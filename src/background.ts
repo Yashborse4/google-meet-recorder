@@ -197,13 +197,32 @@ async function ensureOffscreen(): Promise<void> {
   throw new Error('Offscreen document did not become ready in time');
 }
 
-async function handleOffscreenSave(msg: any): Promise<void> {
-  const saveKey = msg?.sessionId || msg?.videoFilename;
-  if (!msg || (saveKey && savedSessionIds.has(saveKey))) {
-    return;
+async function claimSaveKey(saveKey: string): Promise<boolean> {
+  if (savedSessionIds.has(saveKey)) {
+    return false;
   }
-  if (saveKey) {
-    savedSessionIds.add(saveKey);
+  // Claim synchronously before awaiting storage to prevent concurrent in-memory races
+  savedSessionIds.add(saveKey);
+
+  try {
+    const stored = await (chrome.storage as any)?.session?.get?.('savedSessionIds');
+    const persisted: string[] = Array.isArray(stored?.savedSessionIds) ? stored.savedSessionIds : [];
+    if (persisted.includes(saveKey)) {
+      return false;
+    }
+    const updated = [...persisted, saveKey].slice(-50);
+    await (chrome.storage as any)?.session?.set?.({ savedSessionIds: updated });
+  } catch {}
+
+  return true;
+}
+
+async function handleOffscreenSave(msg: any): Promise<void> {
+  if (!msg) return;
+  const saveKey = msg?.sessionId || msg?.videoFilename;
+  if (saveKey && !(await claimSaveKey(saveKey))) {
+    bglog('Duplicate OFFSCREEN_SAVE ignored for', saveKey);
+    return;
   }
 
   const sanitize = (name: string) => name.replace(/[/\\?%*:|"<>]/g, '-').replace(/\s+/g, '_');
@@ -360,9 +379,10 @@ async function handleOffscreenSave(msg: any): Promise<void> {
   }
 
   // Track completion for safe memory cleanup
-  if (chrome.downloads?.onChanged) {
+  if (activeDownloadId !== null && chrome.downloads?.onChanged) {
+    const targetId = activeDownloadId;
     const downloadListener = (delta: chrome.downloads.DownloadDelta) => {
-      if (activeDownloadId && delta.id === activeDownloadId) {
+      if (delta.id === targetId) {
         if (delta.state && (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
           setTimeout(cleanupSession, 10000);
           chrome.downloads.onChanged.removeListener(downloadListener);
@@ -370,6 +390,8 @@ async function handleOffscreenSave(msg: any): Promise<void> {
       }
     };
     chrome.downloads.onChanged.addListener(downloadListener);
+  } else {
+    setTimeout(cleanupSession, 10000);
   }
 
   // Fallback cleanup timer (5 minutes)
@@ -465,10 +487,15 @@ function postToOffscreen(msg: any): Promise<any> {
     const id = Math.random().toString(36).slice(2);
     msg.__id = id;
 
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
     const cleanup = () => {
       if (settled) return;
       settled = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
       try {
         offscreenPort?.onMessage.removeListener(listener);
       } catch {}
@@ -493,7 +520,8 @@ function postToOffscreen(msg: any): Promise<any> {
 
     // 30s timeout: getUserMedia + AudioContext + MediaRecorder.start() can take
     // a while on first use or slower machines (permission dialogs, cold start)
-    setTimeout(() => {
+    timeoutId = setTimeout(() => {
+      if (settled) return;
       cleanup();
       reject(new Error('Offscreen response timeout'));
     }, 30000);
@@ -505,8 +533,10 @@ async function hydrateStateIfNeeded(): Promise<void> {
     return;
   }
   try {
+    const sessionStorage = (chrome.storage as any)?.session;
+    if (!sessionStorage?.get) return;
     const stored: any = await new Promise((resolve) => {
-      (chrome.storage as any)?.session?.get?.(
+      sessionStorage.get(
         ['recording', 'paused', 'sessionId', 'startedAt', 'realStartTime', 'tabId', 'meetingId', 'waitingForRejoin', 'autoPausedForRejoin'],
         (r: any) => resolve(r || {})
       );

@@ -7,7 +7,7 @@
 // - Auto-stop on call exit / disconnect ("You left the meeting" detection & beforeunload)
 // - Offline resilience (network dropout immunity)
 
-import type { AttendeeRecord } from './db';
+import { ATTENDANCE_ABSENCE_GAP_MS, normalizeAttendeeKey, type AttendeeRecord } from './db';
 
 // --- State Variables ---
 let isRecording = false;
@@ -381,15 +381,7 @@ function checkMeetMuteState(force = false) {
 // --- 4. Attendance & Participant Tracking ---
 const attendanceMap = new Map<string, AttendeeRecord>();
 
-function normalizeParticipantKey(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/\s*\((you|presentation|guest|external|présentation|presentación|präsentation|apresentação|tu|vous|du)\)\s*/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function registerParticipant(rawName: string, idHint?: string, isHost?: boolean): void {
+function registerParticipant(rawName: string, isHost?: boolean): void {
   if (!rawName) return;
   const cleanName = rawName.trim();
   const lower = cleanName.toLowerCase();
@@ -411,6 +403,9 @@ function registerParticipant(rawName: string, idHint?: string, isHost?: boolean)
     lower.includes('turn on') ||
     lower.includes('turn off') ||
     lower.includes('more options') ||
+    lower.startsWith('pin ') ||
+    lower.startsWith('unpin ') ||
+    lower.startsWith('mute ') ||
     lower === 'host' ||
     lower === 'contributor' ||
     /^\d+$/.test(cleanName)
@@ -418,20 +413,25 @@ function registerParticipant(rawName: string, idHint?: string, isHost?: boolean)
     return;
   }
 
-  // Canonical key normalization (ignores (You), (Presentation), localized suffixes, etc.)
-  const canonicalKey = idHint || normalizeParticipantKey(cleanName);
+  // Always key by normalized name so tiles, People panel, captions, self-name, and rejoins never duplicate
+  const canonicalKey = normalizeAttendeeKey(cleanName);
   if (!canonicalKey) return;
 
-  // Clean display name by stripping presentation suffixes
+  // Clean display name by stripping (You), (Presentation), (Host), etc.
   const displayName = cleanName
-    .replace(/\s*\((presentation|guest|external|présentation|presentación|präsentation|apresentação)\)\s*/gi, '')
+    .replace(/\s*\((you|presentation|guest|external|host|meeting host|présentation|presentación|präsentation|apresentação|tu|vous|du)\)\s*/gi, '')
+    .replace(/\s+/g, ' ')
     .trim() || cleanName;
 
   const now = Date.now();
   const existing = attendanceMap.get(canonicalKey);
   if (existing) {
+    const gap = Math.max(0, now - existing.lastSeen);
+    // Only count elapsed time when continuously present; gaps > ATTENDANCE_ABSENCE_GAP_MS mean the person left & rejoined
+    if (gap <= ATTENDANCE_ABSENCE_GAP_MS) {
+      existing.durationMs += gap;
+    }
     existing.lastSeen = now;
-    existing.durationMs = Math.max(existing.durationMs, now - existing.firstSeen);
     if (isHost) existing.isHost = true;
     if (displayName.length > existing.name.length && !displayName.toLowerCase().includes('presentation')) {
       existing.name = displayName;
@@ -456,30 +456,30 @@ function registerSpeaker(speakerName: string): void {
   if (!trimmed || trimmed.toLowerCase() === 'speaker') return;
 
   registerParticipant(trimmed);
-  const canonicalKey = normalizeParticipantKey(trimmed);
+  const canonicalKey = normalizeAttendeeKey(trimmed);
 
   const att = attendanceMap.get(canonicalKey);
   if (att) {
     att.spokeCount++;
     att.lastSpokeAt = Date.now();
-    att.lastSeen = Date.now();
-    att.durationMs = Math.max(att.durationMs, att.lastSeen - att.firstSeen);
   }
 }
 
 function scanParticipants(): void {
   try {
+    // Only record active call presence when actually inside a meeting (not pre-join lobby or post-leave screen)
+    if (!hasLeaveCallButton()) return;
+
     // 1. Current user (self-name)
     const selfEls = document.querySelectorAll<HTMLElement>('[data-self-name]');
     for (const el of selfEls) {
       const selfName = el.getAttribute('data-self-name');
-      if (selfName) registerParticipant(`${selfName} (You)`, 'self');
+      if (selfName) registerParticipant(selfName);
     }
 
     // 2. Video Grid Tiles
     const participantTiles = document.querySelectorAll<HTMLElement>('[data-participant-id], [data-requested-participant-id]');
     for (const tile of participantTiles) {
-      const partId = tile.getAttribute('data-participant-id') || tile.getAttribute('data-requested-participant-id');
       const nameEl = tile.querySelector<HTMLElement>(
         'div.notranslate, span.XEazBc, span.zWGUib, [data-self-name], [aria-label]'
       );
@@ -489,7 +489,7 @@ function scanParticipants(): void {
         nameEl?.textContent ||
         tile.getAttribute('aria-label');
       if (nameText) {
-        registerParticipant(nameText, partId || undefined);
+        registerParticipant(nameText);
       }
     }
 
@@ -508,7 +508,7 @@ function scanParticipants(): void {
       const nameText = nameSpan?.getAttribute('aria-label') || nameSpan?.textContent;
       if (nameText) {
         const isHost = item.textContent?.toLowerCase().includes('host') || false;
-        registerParticipant(nameText, undefined, isHost);
+        registerParticipant(nameText, isHost);
       }
     }
 
@@ -542,8 +542,8 @@ function handleCaption(speakerKey: string, speakerName: string, rawText: string)
   const text = rawText.trim();
   if (!text) return;
 
-  // Track speaker activity in attendance register
-  registerSpeaker(speakerName);
+  // Keep speaker's presence fresh in attendance register
+  registerParticipant(speakerName);
 
   const norm = normalize(text);
   const prev = lastSeen.get(speakerKey);
@@ -572,6 +572,9 @@ function handleCaption(speakerKey: string, speakerName: string, rawText: string)
 function commit(key: string) {
   const entry = prior.get(key);
   if (!entry) return;
+
+  // Count one caption entry per committed utterance rather than per streaming DOM mutation
+  registerSpeaker(entry.speaker);
 
   // Relay to background/offscreen for MeetRecorderDB persistence
   chrome.runtime.sendMessage({
@@ -702,17 +705,24 @@ function getMeetingIdFromUrl(): string {
 function restoreAttendanceRecords(records?: AttendeeRecord[]) {
   if (!Array.isArray(records)) return;
   for (const r of records) {
-    if (!r || !r.id) continue;
-    const existing = attendanceMap.get(r.id);
+    if (!r) continue;
+    const key = normalizeAttendeeKey(r.name || r.id);
+    if (!key) continue;
+    const existing = attendanceMap.get(key);
     if (existing) {
+      const isDisjointSession =
+        (r.firstSeen || 0) > (existing.lastSeen || 0) + ATTENDANCE_ABSENCE_GAP_MS ||
+        (existing.firstSeen || 0) > (r.lastSeen || 0) + ATTENDANCE_ABSENCE_GAP_MS;
       existing.firstSeen = Math.min(existing.firstSeen || r.firstSeen, r.firstSeen || existing.firstSeen);
       existing.lastSeen = Math.max(existing.lastSeen || r.lastSeen, r.lastSeen || existing.lastSeen);
-      existing.durationMs = Math.max(existing.durationMs || 0, r.durationMs || 0, existing.lastSeen - existing.firstSeen);
+      existing.durationMs = isDisjointSession
+        ? (existing.durationMs || 0) + (r.durationMs || 0)
+        : Math.max(existing.durationMs || 0, r.durationMs || 0);
       existing.spokeCount = Math.max(existing.spokeCount || 0, r.spokeCount || 0);
       existing.lastSpokeAt = Math.max(existing.lastSpokeAt || 0, r.lastSpokeAt || 0) || null;
       if (r.isHost) existing.isHost = true;
     } else {
-      attendanceMap.set(r.id, { ...r });
+      attendanceMap.set(key, { ...r, id: key });
     }
   }
 }

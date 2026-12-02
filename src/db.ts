@@ -1,6 +1,16 @@
 // src/db.ts
 // MeetRecorderDB: Local-first IndexedDB engine for crash-proof chunking, WebVTT captions, and session recovery.
 
+export const ATTENDANCE_ABSENCE_GAP_MS = 15000;
+
+export function normalizeAttendeeKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\s*\((you|presentation|guest|external|host|meeting host|présentation|presentación|präsentation|apresentação|tu|vous|du)\)\s*/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export interface AttendeeRecord {
   id: string;
   name: string;
@@ -129,13 +139,14 @@ class RecorderDatabase {
 
       req.onsuccess = () => {
         const session = req.result as SessionRecord | undefined;
-        if (!session) return resolve();
+        if (!session) return;
         session.status = status;
         if (endedAt) session.endedAt = endedAt;
         store.put(session);
-        resolve();
       };
-      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   }
 
@@ -423,7 +434,7 @@ class RecorderDatabase {
     sorted.forEach((att, idx) => {
       const joinStr = att.firstSeen ? new Date(att.firstSeen).toLocaleTimeString() : '--:--';
       const lastStr = att.lastSeen ? new Date(att.lastSeen).toLocaleTimeString() : '--:--';
-      const durMs = Math.max(att.durationMs || 0, (att.lastSeen || 0) - (att.firstSeen || 0));
+      const durMs = Math.max(0, att.durationMs || 0);
       const durationStr = durMs > 0 ? formatDurationStr(durMs) : '< 1 min';
       const spoke = att.spokeCount > 0 ? `Yes (${att.spokeCount})` : 'No';
       const status = 'Present';

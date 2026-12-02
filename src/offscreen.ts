@@ -7,7 +7,7 @@
 // - WebVTT subtitle export alongside video
 // - AudioContext autoplay suspension protection
 
-import { recorderDB, AttendeeRecord } from './db';
+import { recorderDB, AttendeeRecord, ATTENDANCE_ABSENCE_GAP_MS, normalizeAttendeeKey } from './db';
 import { fixWebmDuration } from './webmFix';
 import { getSettings, ExtensionSettings } from './settings';
 
@@ -531,8 +531,11 @@ async function prepareAndRecord(
     mediaRecorder!.onerror = (e: any) => {
       clearTimeout(startTimeout);
       log('MediaRecorder error', e);
-      cleanupStreams();
+      cleanupStreams(false);
       capturing = false;
+      isPaused = false;
+      activeSessionId = null;
+      activeTabId = null;
       pushState(false);
       reject(new Error(e?.name || 'MediaRecorder error'));
     };
@@ -652,17 +655,18 @@ async function prepareAndRecord(
 
           lastSavePayload = savePayload;
 
-          // Transmit save instructions to background via both runtime.sendMessage (reliably wakes suspended MV3 SW) and port
+          // Transmit save instructions to background via runtime.sendMessage (reliably wakes suspended MV3 SW),
+          // falling back to port only if sendMessage wasn't acknowledged.
           for (let attempt = 0; attempt < 4; attempt++) {
             let acked = false;
             try {
               const res = await chrome.runtime.sendMessage(savePayload);
               if (res?.ok) acked = true;
             } catch {}
+            if (acked) break;
             try {
               getPort().postMessage(savePayload);
             } catch {}
-            if (acked) break;
             await new Promise((r) => setTimeout(r, 250));
           }
 
@@ -776,21 +780,27 @@ let pendingAttendance: AttendeeRecord[] = [];
 
 function mergeAttendance(existing: AttendeeRecord[], incoming: AttendeeRecord[]): AttendeeRecord[] {
   const map = new Map<string, AttendeeRecord>();
-  for (const a of existing) {
-    if (a && a.id) map.set(a.id, { ...a });
-  }
-  for (const inc of incoming) {
-    if (!inc || !inc.id) continue;
-    const prev = map.get(inc.id);
+  const mergeRecord = (inc: AttendeeRecord) => {
+    if (!inc) return;
+    const key = normalizeAttendeeKey(inc.name || inc.id);
+    if (!key) return;
+    const prev = map.get(key);
     if (prev) {
       const firstSeen = Math.min(prev.firstSeen || inc.firstSeen, inc.firstSeen || prev.firstSeen);
       const lastSeen = Math.max(prev.lastSeen || inc.lastSeen, inc.lastSeen || prev.lastSeen);
       const spokeCount = Math.max(prev.spokeCount || 0, inc.spokeCount || 0);
       const lastSpokeAt = Math.max(prev.lastSpokeAt || 0, inc.lastSpokeAt || 0) || null;
-      const durationMs = Math.max(prev.durationMs || 0, inc.durationMs || 0, lastSeen - firstSeen);
+      // Only sum durations when the incoming record is a disjoint session after an absence gap;
+      // otherwise incoming is a newer snapshot of the same session so take the max.
+      const isDisjointSession =
+        (inc.firstSeen || 0) > (prev.lastSeen || 0) + ATTENDANCE_ABSENCE_GAP_MS ||
+        (prev.firstSeen || 0) > (inc.lastSeen || 0) + ATTENDANCE_ABSENCE_GAP_MS;
+      const durationMs = isDisjointSession
+        ? (prev.durationMs || 0) + (inc.durationMs || 0)
+        : Math.max(prev.durationMs || 0, inc.durationMs || 0);
       const name = inc.name && inc.name.length >= (prev.name?.length || 0) ? inc.name : prev.name;
-      map.set(inc.id, {
-        id: inc.id,
+      map.set(key, {
+        id: key,
         name,
         firstSeen,
         lastSeen,
@@ -800,8 +810,15 @@ function mergeAttendance(existing: AttendeeRecord[], incoming: AttendeeRecord[])
         isHost: !!(prev.isHost || inc.isHost),
       });
     } else {
-      map.set(inc.id, { ...inc });
+      map.set(key, { ...inc, id: key });
     }
+  };
+
+  for (const a of existing) {
+    mergeRecord(a);
+  }
+  for (const inc of incoming) {
+    mergeRecord(inc);
   }
   return Array.from(map.values());
 }
@@ -872,6 +889,12 @@ function attachRpcListener(port: chrome.runtime.Port): void {
           await prepareAndRecord(streamId, source, meetingId, msg.settings);
           return respond(msg, { ok: true, sessionId: activeSessionId });
         } catch (e: any) {
+          cleanupStreams(false);
+          capturing = false;
+          isPaused = false;
+          activeSessionId = null;
+          activeTabId = null;
+          pushState(false);
           return respond(msg, { ok: false, error: `${e?.name || 'Error'}: ${e?.message || e}` });
         }
       }
