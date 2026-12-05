@@ -615,6 +615,66 @@
         opacity: 1;
         transform: translateX(-50%) translateY(0);
       }
+
+      /* Pre-flight Health Check & Low Disk Warning */
+      .health-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 6px;
+        margin-bottom: 12px;
+      }
+
+      .health-chip {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: var(--surface);
+        border: 1px solid var(--border-subtle);
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 10px;
+        color: var(--text-secondary);
+      }
+
+      .health-chip-val {
+        font-weight: 600;
+        color: var(--text-muted);
+      }
+
+      .health-chip.ok .health-chip-val {
+        color: #81c995;
+      }
+
+      .health-chip.warn .health-chip-val {
+        color: #f59e0b;
+      }
+
+      .low-disk-banner {
+        display: none;
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        color: #fcd34d;
+        border-radius: 7px;
+        padding: 7px 10px;
+        font-size: 11px;
+        margin-bottom: 10px;
+      }
+
+      .text-input {
+        width: 100%;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        color: var(--text);
+        font-size: 11px;
+        padding: 7px 9px;
+        outline: none;
+        margin-top: 4px;
+      }
+
+      .text-input:focus {
+        border-color: var(--primary);
+      }
     </style>
   </head>
   <body>
@@ -671,6 +731,31 @@
             <input type="checkbox" id="toggle-mic-enable" checked />
             <span class="slider"></span>
           </label>
+        </div>
+
+        <!-- Low Disk Warning Banner -->
+        <div id="low-disk-banner" class="low-disk-banner">
+          ⚠️ Low storage space (<span id="low-disk-mb">0</span> MB free). Consider freeing space.
+        </div>
+
+        <!-- Pre-Flight Health Check -->
+        <div id="health-check-bar" class="health-grid">
+          <div id="hc-meet" class="health-chip">
+            <span>Meet</span>
+            <span id="hc-meet-val" class="health-chip-val">Checking…</span>
+          </div>
+          <div id="hc-mic" class="health-chip">
+            <span>Mic</span>
+            <span id="hc-mic-val" class="health-chip-val">Checking…</span>
+          </div>
+          <div id="hc-captions" class="health-chip">
+            <span>Captions</span>
+            <span id="hc-captions-val" class="health-chip-val">Checking…</span>
+          </div>
+          <div id="hc-storage" class="health-chip">
+            <span>Storage</span>
+            <span id="hc-storage-val" class="health-chip-val">Checking…</span>
+          </div>
         </div>
 
         <!-- Action Buttons -->
@@ -777,6 +862,39 @@
 
           <div class="toggle-item">
             <div class="toggle-label">
+              <span class="toggle-title">SRT Subtitles</span>
+              <span class="toggle-desc">Standard SubRip subtitles (.srt)</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setting-save-srt" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-label">
+              <span class="toggle-title">Markdown Notes</span>
+              <span class="toggle-desc">Structured notes &amp; attendees (.md)</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setting-save-md" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-label">
+              <span class="toggle-title">JSON Data Export</span>
+              <span class="toggle-desc">Full structured session data (.json)</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setting-save-json" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-label">
               <span class="toggle-title">Attendance Sheet (Excel)</span>
               <span class="toggle-desc">Auto-download attendee list (.csv / Excel)</span>
             </div>
@@ -784,6 +902,21 @@
               <input type="checkbox" id="setting-save-attendance" />
               <span class="slider"></span>
             </label>
+          </div>
+        </div>
+
+        <!-- Section: Downloads & Integrations -->
+        <div class="settings-section">
+          <div class="section-heading">Downloads &amp; Integrations</div>
+          <div style="margin-bottom: 10px;">
+            <div class="toggle-title">Download Subfolder (optional)</div>
+            <div class="toggle-desc">Relative to Chrome Downloads (e.g. MeetRecordings)</div>
+            <input type="text" id="setting-download-subfolder" class="text-input" placeholder="e.g. MeetRecordings" />
+          </div>
+          <div>
+            <div class="toggle-title">Webhook URL (optional)</div>
+            <div class="toggle-desc">POST JSON summary on stop (https:// or localhost)</div>
+            <input type="url" id="setting-webhook-url" class="text-input" placeholder="https://hooks.example.com/..." />
           </div>
         </div>
 

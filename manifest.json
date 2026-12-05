@@ -30,7 +30,12 @@
     "power"
   ],
   "host_permissions": [
-    "https://meet.google.com/*"
+    "https://meet.google.com/*",
+    "https://*.webex.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -38,7 +43,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://meet.google.com/*"],
+      "matches": ["https://meet.google.com/*", "https://*.webex.com/*"],
       "js": ["scrapingScript.js"],
       "run_at": "document_idle"
     }
@@ -46,15 +51,13 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "offscreen.html",
-        "micsetup.html",
         "icons/icon16.png",
         "icons/icon32.png",
         "icons/icon48.png",
         "icons/icon128.png",
         "icons/icon.svg"
       ],
-      "matches": ["<all_urls>"]
+      "matches": ["https://meet.google.com/*", "https://*.webex.com/*"]
     }
   ],
   "commands": {

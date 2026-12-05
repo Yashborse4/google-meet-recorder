@@ -7,7 +7,20 @@
 // - Auto-stop on call exit / disconnect ("You left the meeting" detection & beforeunload)
 // - Offline resilience (network dropout immunity)
 
-import { ATTENDANCE_ABSENCE_GAP_MS, normalizeAttendeeKey, type AttendeeRecord } from './db';
+import {
+  ATTENDANCE_ABSENCE_GAP_MS,
+  extractMeetingIdFromUrl,
+  isWebexUrl,
+  normalizeAttendeeKey,
+  type AttendeeRecord,
+} from './db';
+import {
+  ALL_CAPTION_REGION_LABELS,
+  ALL_LEAVE_CALL_LABELS,
+  ALL_LEFT_MEETING_PHRASES,
+  ALL_PERMANENT_EXIT_PHRASES,
+  ALL_RETURN_HOME_PHRASES,
+} from './locales';
 
 // --- State Variables ---
 let isRecording = false;
@@ -174,7 +187,8 @@ function createFloatingBadge() {
   floatingBadge.appendChild(floatingDotEl);
   floatingBadge.appendChild(textWrapper);
 
-  floatingBadge.addEventListener('click', () => {
+  stopHint.addEventListener('click', (e) => {
+    e.stopPropagation();
     if (isRecording) {
       flushPendingCaptions();
       chrome.runtime.sendMessage({ type: 'STOP_RECORDING' }).catch(() => {});
@@ -257,12 +271,14 @@ function updateRecordingUI(recording: boolean, paused: boolean = false, waitingF
       timerInterval = null;
     }
     recordingStartTime = 0;
+    if (floatingTimerEl) floatingTimerEl.textContent = '00:00';
     isWaitingForRejoin = false;
   }
 }
 
 // --- 3. Google Meet Mute Sync Observer ("Hot Mic" Privacy Protection) ---
 let cachedMicBtn: HTMLElement | null = null;
+let observedMicBtn: HTMLElement | null = null;
 let micObserver: MutationObserver | null = null;
 
 function findMeetMicButton(): HTMLElement | null {
@@ -302,7 +318,8 @@ function findMeetMicButton(): HTMLElement | null {
   // Priority 3: Fallback button with microphone in aria-label, excluding settings, options, devices, and participants
   for (const b of allButtons) {
     const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-    if ((aria.includes('microphone') || aria.includes('micrófono') || aria.includes('microfone') || aria.includes('mikrofon') || aria.includes('micro')) &&
+    const isWebexMic = isWebexUrl(window.location.href) && (aria.includes('mute my microphone') || aria.includes('unmute my microphone') || aria === 'mute' || aria === 'unmute');
+    if ((isWebexMic || aria.includes('microphone') || aria.includes('micrófono') || aria.includes('microfone') || aria.includes('mikrofon') || aria.includes('micro')) &&
         !aria.includes('setting') && !aria.includes('option') && !aria.includes('device') && !aria.includes('more') && !aria.includes('participant')) {
       cachedMicBtn = b;
       return b;
@@ -355,6 +372,7 @@ function attachMicButtonObserver(btn: HTMLElement) {
   if (micObserver) {
     try { micObserver.disconnect(); } catch {}
   }
+  observedMicBtn = btn;
   micObserver = new MutationObserver(() => {
     checkMeetMuteState();
   });
@@ -363,7 +381,7 @@ function attachMicButtonObserver(btn: HTMLElement) {
 
 function checkMeetMuteState(force = false) {
   const micBtn = findMeetMicButton();
-  if (micBtn && (!micObserver || cachedMicBtn !== micBtn)) {
+  if (micBtn && (!micObserver || observedMicBtn !== micBtn)) {
     attachMicButtonObserver(micBtn);
   }
 
@@ -380,6 +398,8 @@ function checkMeetMuteState(force = false) {
 
 // --- 4. Attendance & Participant Tracking ---
 const attendanceMap = new Map<string, AttendeeRecord>();
+let prevScanKeys = new Set<string>();
+let currentScanKeys: Set<string> | null = null;
 
 function registerParticipant(rawName: string, isHost?: boolean): void {
   if (!rawName) return;
@@ -408,6 +428,7 @@ function registerParticipant(rawName: string, isHost?: boolean): void {
     lower.startsWith('mute ') ||
     lower === 'host' ||
     lower === 'contributor' ||
+    /^\d+\s+others?$/i.test(cleanName) ||
     /^\d+$/.test(cleanName)
   ) {
     return;
@@ -416,6 +437,9 @@ function registerParticipant(rawName: string, isHost?: boolean): void {
   // Always key by normalized name so tiles, People panel, captions, self-name, and rejoins never duplicate
   const canonicalKey = normalizeAttendeeKey(cleanName);
   if (!canonicalKey) return;
+  if (currentScanKeys) {
+    currentScanKeys.add(canonicalKey);
+  }
 
   // Clean display name by stripping (You), (Presentation), (Host), etc.
   const displayName = cleanName
@@ -427,8 +451,10 @@ function registerParticipant(rawName: string, isHost?: boolean): void {
   const existing = attendanceMap.get(canonicalKey);
   if (existing) {
     const gap = Math.max(0, now - existing.lastSeen);
-    // Only count elapsed time when continuously present; gaps > ATTENDANCE_ABSENCE_GAP_MS mean the person left & rejoined
-    if (gap <= ATTENDANCE_ABSENCE_GAP_MS) {
+    // Count elapsed time if continuously present in the previous scan (even if background tab timer was throttled)
+    // or if within ATTENDANCE_ABSENCE_GAP_MS; larger gaps after absence mean the person left & rejoined.
+    const wasInPrevScan = prevScanKeys.has(canonicalKey);
+    if (wasInPrevScan || gap <= ATTENDANCE_ABSENCE_GAP_MS) {
       existing.durationMs += gap;
     }
     existing.lastSeen = now;
@@ -466,6 +492,8 @@ function registerSpeaker(speakerName: string): void {
 }
 
 function scanParticipants(): void {
+  const scanKeys = new Set<string>();
+  currentScanKeys = scanKeys;
   try {
     // Only record active call presence when actually inside a meeting (not pre-join lobby or post-leave screen)
     if (!hasLeaveCallButton()) return;
@@ -520,6 +548,9 @@ function scanParticipants(): void {
     }
   } catch (err) {
     console.warn('[MeetContentScript] scanParticipants error:', err);
+  } finally {
+    prevScanKeys = scanKeys;
+    currentScanKeys = null;
   }
 }
 
@@ -585,6 +616,7 @@ function commit(key: string) {
 
   clearTimeout(entry.timer);
   prior.delete(key);
+  lastSeen.delete(key);
 }
 
 function flushPendingCaptions() {
@@ -597,11 +629,22 @@ const KNOWN_SPEAKER_CLASSES = ['.NWpY1d'];
 const KNOWN_CAPTION_CONTAINER_CLASSES = ['.nMcdL'];
 
 // Track per-node MutationObservers to prevent leaks during long meetings
-const captionNodeObservers: Set<MutationObserver> = new Set();
+const captionNodeObservers = new Map<HTMLElement, MutationObserver>();
+
+function resolveSpeakerName(cl: HTMLElement): string {
+  for (const sel of KNOWN_SPEAKER_CLASSES) {
+    const s = cl.querySelector<HTMLElement>(sel);
+    if (s?.textContent?.trim()) {
+      return s.textContent.trim();
+    }
+  }
+  const partId = cl.getAttribute('data-participant-id');
+  const avatarImg = cl.querySelector<HTMLImageElement>('img[alt]');
+  return avatarImg?.alt?.trim() || partId || 'Speaker';
+}
 
 function scanCaptionNode(cl: HTMLElement) {
   let txtNode: HTMLElement | null = null;
-  let speakerName = 'Speaker';
 
   // Tier 1: Known classes
   for (const sel of KNOWN_CAPTION_TEXT_CLASSES) {
@@ -612,13 +655,7 @@ function scanCaptionNode(cl: HTMLElement) {
     }
   }
 
-  for (const sel of KNOWN_SPEAKER_CLASSES) {
-    const s = cl.querySelector<HTMLElement>(sel);
-    if (s?.textContent?.trim()) {
-      speakerName = s.textContent.trim();
-      break;
-    }
-  }
+  let speakerName = resolveSpeakerName(cl);
 
   // Tier 2: Semantic / Data-attribute heuristics
   if (!txtNode) {
@@ -627,20 +664,23 @@ function scanCaptionNode(cl: HTMLElement) {
               (cl.childElementCount > 0 ? (cl.lastElementChild as HTMLElement) : null);
   }
 
-  if (speakerName === 'Speaker') {
-    const partId = cl.getAttribute('data-participant-id');
-    const avatarImg = cl.querySelector<HTMLImageElement>('img[alt]');
-    speakerName = avatarImg?.alt?.trim() || partId || 'Speaker';
-  }
-
   if (!txtNode) {
     console.warn('[MeetCaptionScraper] Warning: Caption container found but text node could not be resolved.');
     return;
   }
 
-  const key = cl.getAttribute('data-participant-id') || speakerName;
+  if (txtNode.dataset.gmeetRecObserved === 'true') {
+    return;
+  }
+  txtNode.dataset.gmeetRecObserved = 'true';
+
+  const key = cl.getAttribute('data-participant-id') || (speakerName !== 'Speaker' ? speakerName : `node-${captionNodeObservers.size}`);
 
   const push = () => {
+    if (speakerName === 'Speaker') {
+      const updated = resolveSpeakerName(cl);
+      if (updated !== 'Speaker') speakerName = updated;
+    }
     const trimmed = txtNode?.textContent?.trim() ?? '';
     if (trimmed) handleCaption(key, speakerName, trimmed);
   };
@@ -648,7 +688,7 @@ function scanCaptionNode(cl: HTMLElement) {
   push();
   const obs = new MutationObserver(push);
   obs.observe(txtNode, { childList: true, subtree: true, characterData: true });
-  captionNodeObservers.add(obs);
+  captionNodeObservers.set(txtNode, obs);
 }
 
 let captionRegionObserver: MutationObserver | null = null;
@@ -657,21 +697,41 @@ function launchCaptionRegionObserver(region: HTMLElement) {
   captionRegionObserver?.disconnect();
 
   // Disconnect all existing per-node observers to prevent accumulation
-  captionNodeObservers.forEach((obs) => { try { obs.disconnect(); } catch {} });
+  captionNodeObservers.forEach((obs, node) => {
+    try { obs.disconnect(); } catch {}
+    delete node.dataset.gmeetRecObserved;
+  });
   captionNodeObservers.clear();
 
   captionRegionObserver = new MutationObserver((mutations) => {
     mutations.forEach((mutation) => {
+      mutation.removedNodes.forEach((node) => {
+        if (node instanceof HTMLElement) {
+          for (const [observedNode, obs] of captionNodeObservers.entries()) {
+            if (node === observedNode || node.contains(observedNode)) {
+              try { obs.disconnect(); } catch {}
+              delete observedNode.dataset.gmeetRecObserved;
+              captionNodeObservers.delete(observedNode);
+            }
+          }
+        }
+      });
+
       mutation.addedNodes.forEach((node) => {
         if (node instanceof HTMLElement) {
           // Check known container or any block element inside the region
           let matched = false;
           for (const sel of KNOWN_CAPTION_CONTAINER_CLASSES) {
-            if (node.matches(sel) || node.querySelector(sel)) {
-              scanCaptionNode(node.matches(sel) ? node : (node.querySelector(sel) as HTMLElement));
+            if (node.matches(sel)) {
+              scanCaptionNode(node);
               matched = true;
-              break;
             }
+            const nested = node.querySelectorAll<HTMLElement>(sel);
+            if (nested.length > 0) {
+              nested.forEach(scanCaptionNode);
+              matched = true;
+            }
+            if (matched) break;
           }
           if (!matched && node.childElementCount > 0) {
             scanCaptionNode(node);
@@ -690,16 +750,10 @@ function launchCaptionRegionObserver(region: HTMLElement) {
 
 // --- 5. Smart Rejoin Detection & Auto-Stop on Permanent Exit ---
 function getMeetingIdFromUrl(): string {
-  try {
-    const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
-    if (!path || path === 'landing' || path === 'new' || path.startsWith('_meet')) {
-      return 'google-meet';
-    }
-    const parts = path.split('/');
-    return parts[parts.length - 1] || 'google-meet';
-  } catch {
-    return 'google-meet';
-  }
+  return (
+    extractMeetingIdFromUrl(window.location.href) ||
+    (isWebexUrl(window.location.href) ? 'cisco-webex' : 'google-meet')
+  );
 }
 
 function restoreAttendanceRecords(records?: AttendeeRecord[]) {
@@ -728,19 +782,18 @@ function restoreAttendanceRecords(records?: AttendeeRecord[]) {
 }
 
 function hasLeaveCallButton(): boolean {
+  if (isWebexUrl(window.location.href) && document.querySelector('[data-test="leave-button"], [data-test="end-meeting-button"]')) {
+    return true;
+  }
   const buttons = document.querySelectorAll<HTMLElement>('button, [role="button"]');
   for (const btn of buttons) {
     const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
     const tooltip = (btn.getAttribute('data-tooltip') || '').toLowerCase();
     const label = `${aria} ${tooltip}`;
     if (
-      label.includes('leave call') ||
-      label.includes('salir de la llamada') ||
-      label.includes("quitter l'appel") ||
-      label.includes('quitter la réunion') ||
-      label.includes('anruf verlassen') ||
-      label.includes('sair da chamada') ||
-      label.includes('abbandona la chiamata')
+      ALL_LEAVE_CALL_LABELS.some((phrase) => label.includes(phrase)) ||
+      (isWebexUrl(window.location.href) &&
+        (label.includes('leave meeting') || label.includes('end meeting') || label.includes('end call')))
     ) {
       return true;
     }
@@ -760,14 +813,7 @@ function attachReturnHomeButtonListener(): void {
     if (btn.dataset.gmeetRecHomeBound === 'true') continue;
     const text = (btn.textContent || '').trim().toLowerCase();
     const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-    if (
-      text.includes('return to home screen') ||
-      aria.includes('return to home screen') ||
-      text.includes('volver a la pantalla de inicio') ||
-      text.includes("revenir à l'écran d'accueil") ||
-      text.includes('zurück zum startbildschirm') ||
-      text.includes('voltar à tela inicial')
-    ) {
+    if (ALL_RETURN_HOME_PHRASES.some((phrase) => text.includes(phrase) || aria.includes(phrase))) {
       btn.dataset.gmeetRecHomeBound = 'true';
       btn.addEventListener('click', () => {
         if (isRecording) {
@@ -804,45 +850,10 @@ function checkForMeetingExit() {
 
   if (!isRecording) return;
 
-  const textContent = document.body.innerText || '';
+  const textContent = document.body.textContent || '';
 
   // 1. Permanent / non-rejoinable exit phrases -> immediately finalize and save recording
-  const permanentExitPhrases = [
-    // English
-    'You have been removed from the meeting',
-    'You’ve been removed from the meeting',
-    'The meeting has ended for everyone',
-    'Your host ended the meeting',
-    'No one responded to your request to join',
-    'Your request to join was denied',
-    // Spanish
-    'Se ha terminado la reunión para todos',
-    'El organizador ha finalizado la reunión',
-    'Te han quitado de la reunión',
-    'Se te ha expulsado de la reunión',
-    'Nadie ha respondido a tu solicitud para unirte',
-    // French
-    'La réunion est terminée pour tout le monde',
-    'L\'organisateur a mis fin à la réunion',
-    'Vous avez été exclu de la réunion',
-    'Personne n\'a répondu à votre demande de participation',
-    // German
-    'Die Besprechung wurde für alle beendet',
-    'Der Organisator hat die Besprechung beendet',
-    'Sie wurden aus der Besprechung entfernt',
-    'Niemand hat auf Ihre Teilnahmebitte geantwortet',
-    // Portuguese
-    'A reunião terminou para todos',
-    'O organizador encerrou a reunião',
-    'Você foi removido da reunião',
-    'Ninguém respondeu ao seu pedido de participação',
-    // Italian
-    'La riunione è terminata per tutti',
-    'L\'organizzatore ha terminato la riunione',
-    'Sei stato rimosso dalla riunione',
-  ];
-
-  for (const phrase of permanentExitPhrases) {
+  for (const phrase of ALL_PERMANENT_EXIT_PHRASES) {
     if (textContent.includes(phrase)) {
       console.log(`[MeetContentScript] Detected permanent exit phrase: "${phrase}". Auto-finalizing recording...`);
       flushPendingCaptions();
@@ -853,31 +864,10 @@ function checkForMeetingExit() {
   }
 
   // 2. Recoverable leave screen ("You left the meeting" with "Rejoin" option) -> pause and wait for rejoin
-  const leftPhrases = [
-    'You left the meeting',
-    'Has salido de la reunión',
-    'Vous avez quitté la réunion',
-    'Sie haben die Besprechung verlassen',
-    'Você saiu da reunião',
-    'Hai abbandonato la riunione',
-    'Sei uscito dalla riunione',
-    'Je hebt de vergadering verlaten',
-  ];
-
-  const returnHomePhrases = [
-    'Return to home screen',
-    'volver a la pantalla de inicio',
-    'revenir à l\'écran d\'accueil',
-    'zurück zum startbildschirm',
-    'voltar à tela inicial',
-    'torna alla schermata iniziale',
-    'terug naar startscherm',
-  ];
-
   const lowerText = textContent.toLowerCase();
   const isOnLeftScreen =
-    leftPhrases.some((p) => textContent.includes(p)) ||
-    (hasJoinedCallInThisPageLoad && !inActiveCall && returnHomePhrases.some((p) => lowerText.includes(p.toLowerCase())));
+    ALL_LEFT_MEETING_PHRASES.some((p) => textContent.includes(p)) ||
+    (hasJoinedCallInThisPageLoad && !inActiveCall && ALL_RETURN_HOME_PHRASES.some((p) => lowerText.includes(p)));
 
   if (isOnLeftScreen) {
     attachReturnHomeButtonListener();
@@ -928,6 +918,14 @@ window.addEventListener('online', () => {
 let _throttleMute: number | null = null;
 let _throttleExit: number | null = null;
 
+function findCaptionRegion(): HTMLElement | null {
+  for (const label of ALL_CAPTION_REGION_LABELS) {
+    const el = document.querySelector<HTMLElement>(`div[role="region"][aria-label*="${label}" i]`);
+    if (el) return el;
+  }
+  return null;
+}
+
 const rootObserver = new MutationObserver((mutations) => {
   // Skip mutations caused by our own injected elements
   const allOurs = mutations.every((m) => {
@@ -949,15 +947,7 @@ const rootObserver = new MutationObserver((mutations) => {
   }
 
   // 2. Monitor caption region (Multi-Tier ARIA region supporting all languages)
-  const captionRegion =
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="caption" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="subtítulo" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="legenda" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="untertitel" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="sous-titre" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="sottotitoli" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="transcription" i]') ||
-    document.querySelector<HTMLElement>('div[role="region"][aria-label*="字幕" i]');
+  const captionRegion = findCaptionRegion();
 
   if (captionRegion && !captionRegion.dataset.observerAttached) {
     captionRegion.dataset.observerAttached = 'true';
@@ -1139,8 +1129,15 @@ if (document.readyState === 'loading') {
 // Runtime messaging listener
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'RECORDING_STATE') {
-    if (msg.startedAt) recordingStartTime = msg.startedAt;
-    updateRecordingUI(!!msg.recording, !!msg.paused, !!msg.waitingForRejoin);
+    const nextRecording = !!msg.recording;
+    if (nextRecording) {
+      if (typeof msg.startedAt === 'number' && msg.startedAt > 0) {
+        recordingStartTime = msg.startedAt;
+      } else if (!isRecording || !recordingStartTime) {
+        recordingStartTime = Date.now();
+      }
+    }
+    updateRecordingUI(nextRecording, !!msg.paused, !!msg.waitingForRejoin);
     if (msg.recording) {
       if (hasLeaveCallButton()) {
         hasJoinedCallInThisPageLoad = true;
@@ -1173,8 +1170,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg?.type === 'RESET_TRANSCRIPT') {
+    prior.forEach((entry) => clearTimeout(entry.timer));
     prior.clear();
     lastSeen.clear();
+    attendanceMap.clear();
+    prevScanKeys.clear();
     sendResponse({ ok: true });
     return false;
   }
@@ -1188,6 +1188,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       meetingId,
       timestamp: Date.now(),
     });
+    return false;
+  }
+
+  if (msg?.type === 'GET_DIAGNOSTICS') {
+    const inCall = hasLeaveCallButton();
+    const captionsEnabled = !!findCaptionRegion();
+    const isMuted = getMeetMuteState();
+    sendResponse({
+      ok: true,
+      inCall,
+      captionsEnabled,
+      isMuted,
+      attendeeCount: attendanceMap.size,
+      meetingId: getMeetingIdFromUrl(),
+    });
+    return false;
+  }
+
+  if (msg?.type === 'LOW_DISK_WARNING') {
+    if (floatingBadge) {
+      floatingBadge.style.borderColor = '#F59E0B';
+      floatingBadge.title = `Low disk space (${msg.availableMB ?? '?'} MB free) — consider stopping soon`;
+    }
+    sendResponse({ ok: true });
     return false;
   }
 

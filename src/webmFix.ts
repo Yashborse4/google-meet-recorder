@@ -48,8 +48,8 @@ function writeVint(value: number, minLength = 1): Uint8Array {
   const bytes = new Uint8Array(length);
   let val = value;
   for (let i = length - 1; i >= 0; i--) {
-    bytes[i] = val & 0xff;
-    val >>>= 8;
+    bytes[i] = val % 256;
+    val = Math.floor(val / 256);
   }
   bytes[0] |= 0x80 >> (length - 1);
   return bytes;
@@ -226,9 +226,10 @@ export async function fixWebmDuration(blob: Blob, durationMs: number): Promise<B
   if (newInfoVint.length === infoSizeVint.length) {
     headBuffer.set(newInfoVint, infoSizePos);
 
-    // Update Segment size if not unknown size (0x01FFFFFFFFFFFFFF or 0xFF)
+    // Update Segment size if not unknown size (all VINT data bits = 1)
     if (segmentSizeVint && segmentSizeVint.value > 0 && segmentSizeVint.length <= 8) {
-      const isUnknownSize = (headBuffer[segmentSizePos] & 0x01) && headBuffer[segmentSizePos + 1] === 0xff;
+      const maxUnknownVal = Math.pow(2, 7 * segmentSizeVint.length) - 1;
+      const isUnknownSize = segmentSizeVint.value === maxUnknownVal;
       if (!isUnknownSize) {
         const newSegSize = segmentSizeVint.value + 11;
         const newSegVint = writeVint(newSegSize, segmentSizeVint.length);
@@ -244,6 +245,19 @@ export async function fixWebmDuration(blob: Blob, durationMs: number): Promise<B
     return new Blob([before, durationElement, after, blob.slice(sliceSize)], { type: blob.type });
   } else {
     // If VINT length expanded, slice and rebuild buffer accurately
+    const sizeDelta = 11 + (newInfoVint.length - infoSizeVint.length);
+    if (segmentSizeVint && segmentSizeVint.value > 0 && segmentSizeVint.length <= 8) {
+      const maxUnknownVal = Math.pow(2, 7 * segmentSizeVint.length) - 1;
+      const isUnknownSize = segmentSizeVint.value === maxUnknownVal;
+      if (!isUnknownSize) {
+        const newSegSize = segmentSizeVint.value + sizeDelta;
+        const newSegVint = writeVint(newSegSize, segmentSizeVint.length);
+        if (newSegVint.length === segmentSizeVint.length) {
+          headBuffer.set(newSegVint, segmentSizePos);
+        }
+      }
+    }
+
     const beforeInfoSize = headBuffer.subarray(0, infoSizePos);
     const between = headBuffer.subarray(infoSizePos + infoSizeVint.length, infoDataEnd);
     const rest = headBuffer.subarray(infoDataEnd);

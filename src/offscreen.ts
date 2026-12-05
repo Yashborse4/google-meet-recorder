@@ -105,6 +105,7 @@ let finalizePromise: Promise<void> | null = null;
 let lastSavePayload: any = null;
 
 function getEffectiveStartTime() {
+  if (!sessionStartTime) return 0;
   const currentPause = isPaused && lastPauseTime > 0 ? (Date.now() - lastPauseTime) : 0;
   return sessionStartTime + totalPausedTime + currentPause;
 }
@@ -113,9 +114,34 @@ function getActiveDuration() {
   return Math.max(0, Date.now() - getEffectiveStartTime());
 }
 
+const LOW_DISK_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500 MB
+let lowDiskWarnedForSession = false;
+
+async function checkDiskQuota(): Promise<void> {
+  if (lowDiskWarnedForSession) return;
+  try {
+    if (!navigator.storage?.estimate) return;
+    const est = await navigator.storage.estimate();
+    if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+      const availableBytes = Math.max(0, est.quota - est.usage);
+      if (availableBytes < LOW_DISK_THRESHOLD_BYTES) {
+        lowDiskWarnedForSession = true;
+        const availableMB = Math.round(availableBytes / (1024 * 1024));
+        log(`Low disk space warning: ${availableMB} MB available`);
+        try {
+          getPort().postMessage({ type: 'LOW_DISK_WARNING', availableMB, tabId: activeTabId });
+        } catch {}
+        chrome.runtime.sendMessage({ type: 'LOW_DISK_WARNING', availableMB, tabId: activeTabId }).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
 // Keep MV3 Service Worker awake while recording or paused waiting for rejoin
+let keepaliveTick = 0;
 setInterval(() => {
   if (capturing) {
+    keepaliveTick++;
     try {
       getPort().postMessage({
         type: 'OFFSCREEN_KEEPALIVE',
@@ -128,6 +154,9 @@ setInterval(() => {
         realStartTime: sessionStartTime,
       });
     } catch {}
+    if (keepaliveTick % 3 === 0) {
+      void checkDiskQuota();
+    }
   }
 }, 20000);
 
@@ -170,31 +199,40 @@ async function updateMicState() {
         log('Mic needed. Acquiring microphone hardware dynamically...');
         const stream = await maybeGetMicStream();
         if (stream) {
-          // Double check if we still need it after await
-          if (!(isMicEnabledBySetting && !isMeetMuted)) {
+          // Re-read module-level audioContext after await (cleanupStreams may have closed/cleared it)
+          const ctx = audioContext as AudioContext | null;
+          if (!ctx || ctx.state === 'closed' || !(isMicEnabledBySetting && !isMeetMuted)) {
             stream.getTracks().forEach((t) => t.stop());
           } else {
-            currentMicStream = stream;
             const micTrack = stream.getAudioTracks()[0];
-            if (micTrack) {
-              currentMicTrack = micTrack;
+            if (!micTrack) {
+              stream.getTracks().forEach((t) => t.stop());
+            } else {
               try {
                 micAudioMediaStream = new MediaStream([micTrack]);
-                micAudioSourceNode = audioContext.createMediaStreamSource(micAudioMediaStream);
-                micGainNode = audioContext.createGain();
+                micAudioSourceNode = ctx.createMediaStreamSource(micAudioMediaStream);
+                micGainNode = ctx.createGain();
                 micGainNode.gain.value = 1.0;
                 micAudioSourceNode.connect(micGainNode);
                 if (mixedDestNode) {
                   micGainNode.connect(mixedDestNode);
                 }
+                currentMicStream = stream;
+                currentMicTrack = micTrack;
                 log('Mic audio connected dynamically');
               } catch (err) {
                 log('Mic audio routing failed:', err);
+                try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+                try { micAudioSourceNode?.disconnect(); } catch {}
+                try { micGainNode?.disconnect(); } catch {}
+                micAudioMediaStream = null;
+                micAudioSourceNode = null;
+                micGainNode = null;
               }
             }
           }
         }
-      } else if (micGainNode && audioContext) {
+      } else if (micGainNode && audioContext && audioContext.state !== 'closed') {
         try {
           const now = audioContext.currentTime;
           micGainNode.gain.cancelScheduledValues(now);
@@ -288,8 +326,9 @@ async function setupAudioMixing(
 ): Promise<MediaStream> {
   const tabAudio = tabStream.getAudioTracks()[0];
   const videoTracks = tabStream.getVideoTracks();
+  const settings = resolvedSettings || await getSettings();
 
-  if (!tabAudio && !micStream) {
+  if (!tabAudio && !micStream && !settings.autoMixMic) {
     return tabStream;
   }
 
@@ -335,6 +374,12 @@ async function setupAudioMixing(
       log('Tab audio connected to recorder destination');
     } catch (err) {
       log('Tab audio source connection failed; using raw tab audio', err);
+      try { tabAudioSourceNode?.disconnect(); } catch {}
+      try { audioContext?.close().catch?.(() => {}); } catch {}
+      tabAudioSourceNode = null;
+      tabAudioMediaStream = null;
+      mixedDestNode = null;
+      audioContext = null;
       return tabStream;
     }
   }
@@ -359,7 +404,6 @@ async function setupAudioMixing(
   }
 
   // Enforce settings and Google Meet mute status
-  const settings = resolvedSettings || await getSettings();
   isMicEnabledBySetting = !!settings.autoMixMic;
   updateMicState();
 
@@ -492,6 +536,8 @@ async function prepareAndRecord(
   totalPausedTime = 0;
   lastPauseTime = 0;
   chunkSequence = 0;
+  lowDiskWarnedForSession = false;
+  void checkDiskQuota();
 
   await recorderDB.createSession(activeSessionId, meetingId, mime);
   log(`Created recording session in IndexedDB: ${activeSessionId} (${mime}, hasAudio=${hasAudio})`);
@@ -536,7 +582,11 @@ async function prepareAndRecord(
       isPaused = false;
       activeSessionId = null;
       activeTabId = null;
-      pushState(false);
+      activeMeetingId = 'google-meet';
+      sessionStartTime = 0;
+      totalPausedTime = 0;
+      lastPauseTime = 0;
+      pushState(false, { startedAt: 0, realStartTime: 0 });
       reject(new Error(e?.name || 'MediaRecorder error'));
     };
 
@@ -591,12 +641,15 @@ async function prepareAndRecord(
             log(`MP4 container assembled: size=${finalVideoBlob.size} bytes`);
           }
 
-          // 3. Subtitle and Plain Text Transcript compilation
+          // 3. Subtitle, Plain Text, SRT, Markdown, and JSON compilation
           const vttContent = await recorderDB.generateWebVTT(finishedSessionId);
           const vttBlob = new Blob([vttContent], { type: 'text/vtt' });
 
           const txtContent = await recorderDB.generatePlainText(finishedSessionId);
           const txtBlob = new Blob([txtContent], { type: 'text/plain' });
+
+          const srtContent = await recorderDB.generateSRT(finishedSessionId);
+          const srtBlob = new Blob([srtContent || ''], { type: 'application/x-subrip' });
 
           // 4. Attendance Sheet compilation
           const sessionAttendance = pendingAttendance.length > 0
@@ -607,39 +660,61 @@ async function prepareAndRecord(
             await recorderDB.saveAttendance(finishedSessionId, pendingAttendance).catch(() => {});
           }
 
+          const endedAt = Date.now();
           const attendanceCsv = recorderDB.generateAttendanceCSV(
             sessionAttendance,
             meetingId || 'google-meet',
             sessionStartTime,
-            Date.now()
+            endedAt
           );
           const attendanceBlob = new Blob([attendanceCsv], { type: 'text/csv;charset=utf-8' });
+
+          const mdContent = await recorderDB.generateMarkdown(finishedSessionId, sessionAttendance, endedAt);
+          const mdBlob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+
+          const jsonContent = await recorderDB.generateJSON(finishedSessionId, sessionAttendance, endedAt);
+          const jsonBlob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
 
           // Filenames
           const suffix = (meetingId || 'google-meet').replace(/[/\\?%*:|"<>]/g, '-');
 
-          const timestamp = Date.now();
+          const timestamp = endedAt;
           const ext = mime.includes('mp4') ? 'mp4' : 'webm';
           const videoFilename = `GoogleMeet-Recording-${suffix}-${timestamp}.${ext}`;
           const txtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.txt`;
           const vttFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.vtt`;
+          const srtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.srt`;
+          const mdFilename = `GoogleMeet-Notes-${suffix}-${timestamp}.md`;
+          const jsonFilename = `GoogleMeet-Session-${suffix}-${timestamp}.json`;
           const attendanceFilename = `GoogleMeet-Attendance-${suffix}-${timestamp}.csv`;
 
           const videoBlobUrl = URL.createObjectURL(finalVideoBlob);
           const txtBlobUrl = URL.createObjectURL(txtBlob);
           const vttBlobUrl = URL.createObjectURL(vttBlob);
+          const srtBlobUrl = URL.createObjectURL(srtBlob);
+          const mdBlobUrl = URL.createObjectURL(mdBlob);
+          const jsonBlobUrl = URL.createObjectURL(jsonBlob);
           const attendanceBlobUrl = URL.createObjectURL(attendanceBlob);
 
           // Data URLs as bulletproof fallback that survives context isolation
           const txtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(txtContent)}`;
           const vttDataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(vttContent)}`;
+          const srtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(srtContent)}`;
+          const mdDataUrl = `data:text/markdown;charset=utf-8,${encodeURIComponent(mdContent)}`;
+          const jsonDataUrl = `data:application/json;charset=utf-8,${encodeURIComponent(jsonContent)}`;
           const attendanceDataUrl = `data:text/csv;charset=utf-8,${encodeURIComponent(attendanceCsv)}`;
 
-          await recorderDB.updateSessionStatus(finishedSessionId, 'COMPLETED', Date.now());
+          await recorderDB.updateSessionStatus(finishedSessionId, 'COMPLETED', endedAt);
 
           const savePayload = {
             type: 'OFFSCREEN_SAVE',
             sessionId: finishedSessionId,
+            meetingId: meetingId || 'google-meet',
+            startedAt: sessionStartTime,
+            endedAt,
+            durationMs,
+            attendeeCount: sessionAttendance.length,
+            transcriptPreview: txtContent.slice(0, 4000),
             videoBlobUrl,
             videoFilename,
             txtBlobUrl,
@@ -648,6 +723,15 @@ async function prepareAndRecord(
             vttBlobUrl,
             vttDataUrl,
             vttFilename,
+            srtBlobUrl,
+            srtDataUrl,
+            srtFilename,
+            mdBlobUrl,
+            mdDataUrl,
+            mdFilename,
+            jsonBlobUrl,
+            jsonDataUrl,
+            jsonFilename,
             attendanceBlobUrl,
             attendanceDataUrl,
             attendanceFilename,
@@ -683,7 +767,11 @@ async function prepareAndRecord(
           isPaused = false;
           activeSessionId = null;
           activeTabId = null;
-          pushState(false);
+          activeMeetingId = 'google-meet';
+          sessionStartTime = 0;
+          totalPausedTime = 0;
+          lastPauseTime = 0;
+          pushState(false, { startedAt: 0, realStartTime: 0 });
         }
       })();
     };
@@ -848,7 +936,15 @@ function stopRecording(attendance?: AttendeeRecord[]) {
 }
 
 function revokeSessionResources(msg: any): void {
-  for (const key of ['videoBlobUrl', 'txtBlobUrl', 'vttBlobUrl', 'attendanceBlobUrl']) {
+  for (const key of [
+    'videoBlobUrl',
+    'txtBlobUrl',
+    'vttBlobUrl',
+    'srtBlobUrl',
+    'mdBlobUrl',
+    'jsonBlobUrl',
+    'attendanceBlobUrl',
+  ]) {
     if (typeof msg?.[key] === 'string') {
       try {
         URL.revokeObjectURL(msg[key]);
@@ -887,14 +983,23 @@ function attachRpcListener(port: chrome.runtime.Port): void {
           isMeetMuted = initialMuted;
           log(`OFFSCREEN_START initialized with isMeetMuted=${isMeetMuted}, tabId=${activeTabId}`);
           await prepareAndRecord(streamId, source, meetingId, msg.settings);
-          return respond(msg, { ok: true, sessionId: activeSessionId });
+          return respond(msg, {
+            ok: true,
+            sessionId: activeSessionId,
+            startedAt: getEffectiveStartTime(),
+            realStartTime: sessionStartTime,
+          });
         } catch (e: any) {
           cleanupStreams(false);
           capturing = false;
           isPaused = false;
           activeSessionId = null;
           activeTabId = null;
-          pushState(false);
+          activeMeetingId = 'google-meet';
+          sessionStartTime = 0;
+          totalPausedTime = 0;
+          lastPauseTime = 0;
+          pushState(false, { startedAt: 0, realStartTime: 0 });
           return respond(msg, { ok: false, error: `${e?.name || 'Error'}: ${e?.message || e}` });
         }
       }
@@ -1012,7 +1117,11 @@ function attachRpcListener(port: chrome.runtime.Port): void {
         isPaused = false;
         activeSessionId = null;
         activeTabId = null;
-        pushState(false);
+        activeMeetingId = 'google-meet';
+        sessionStartTime = 0;
+        totalPausedTime = 0;
+        lastPauseTime = 0;
+        pushState(false, { startedAt: 0, realStartTime: 0 });
         return respond(msg, { ok: true });
       }
 

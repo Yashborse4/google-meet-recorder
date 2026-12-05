@@ -3,6 +3,66 @@
 
 export const ATTENDANCE_ABSENCE_GAP_MS = 15000;
 
+export const SUPPORTED_MEETING_URL_PATTERNS = [
+  'https://meet.google.com/*',
+  'https://*.webex.com/*',
+];
+
+export function isWebexUrl(urlStr?: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return host === 'webex.com' || host.endsWith('.webex.com');
+  } catch {
+    return false;
+  }
+}
+
+export function isSupportedMeetingUrl(urlStr?: string): boolean {
+  if (!urlStr) return false;
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return host.includes('meet.google.com') || host === 'webex.com' || host.endsWith('.webex.com');
+  } catch {
+    return false;
+  }
+}
+
+export function extractMeetingIdFromUrl(urlStr?: string): string | null {
+  if (!urlStr) return null;
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase();
+    if (host.includes('meet.google.com')) {
+      const path = u.pathname.replace(/^\/+|\/+$/g, '');
+      if (!path || path === 'landing' || path === 'new' || path.startsWith('_meet')) {
+        return null;
+      }
+      const parts = path.split('/');
+      const code = parts[parts.length - 1];
+      if (code && code.length >= 3 && code !== 'landing') {
+        return code;
+      }
+      return null;
+    }
+    if (host === 'webex.com' || host.endsWith('.webex.com')) {
+      const mtid = u.searchParams.get('MTID') || u.searchParams.get('meetingId');
+      if (mtid && mtid.trim().length >= 3) {
+        return `webex-${mtid.trim().slice(0, 24)}`;
+      }
+      const parts = u.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (last && last.length >= 3 && !['wbxmjs', 'join', 'meet', 'webappng'].includes(last.toLowerCase())) {
+        return `webex-${last.slice(0, 32)}`;
+      }
+      return 'cisco-webex';
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeAttendeeKey(name: string): string {
   return name
     .toLowerCase()
@@ -86,7 +146,17 @@ class RecorderDatabase {
         }
       };
 
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          this.dbPromise = null;
+        };
+        db.onclose = () => {
+          this.dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
         this.dbPromise = null;
         reject(req.error);
@@ -155,8 +225,20 @@ class RecorderDatabase {
     return new Promise((resolve, reject) => {
       const tx = db.transaction('sessions', 'readonly');
       const store = tx.objectStore('sessions');
-      const index = store.index('by_status');
-      const req = index.getAll('RECORDING');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const all: SessionRecord[] = req.result || [];
+        resolve(all.filter((s) => s.status === 'RECORDING' || s.status === 'FINALIZING'));
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  public async getAllSessions(): Promise<SessionRecord[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('sessions', 'readonly');
+      const req = tx.objectStore('sessions').getAll();
       req.onsuccess = () => resolve(req.result || []);
       req.onerror = () => reject(req.error);
     });
@@ -298,9 +380,11 @@ class RecorderDatabase {
       const nextTime = i + 1 < captions.length ? captions[i + 1].relativeTimeMs : startMs + 3000;
       const endMs = Math.min(startMs + 7000, Math.max(startMs + 1500, nextTime));
 
+      const safeSpeaker = c.speaker.replace(/[<>]/g, '').replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
+      const safeText = c.text.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
       vtt += `${i + 1}\n`;
       vtt += `${formatVttTime(startMs)} --> ${formatVttTime(endMs)}\n`;
-      vtt += `<v ${c.speaker}>${c.text}\n\n`;
+      vtt += `<v ${safeSpeaker}>${safeText}\n\n`;
     }
 
     return vtt;
@@ -340,6 +424,130 @@ class RecorderDatabase {
     return txt;
   }
 
+  /**
+   * Generates a standard SubRip (.srt) subtitle file from stored captions.
+   */
+  public async generateSRT(sessionId: string): Promise<string> {
+    const captions = await this.getCaptions(sessionId);
+    if (!captions.length) return '';
+
+    const formatSrtTime = (ms: number): string => {
+      const totalSec = Math.floor(ms / 1000);
+      const hours = Math.floor(totalSec / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      const millis = ms % 1000;
+      return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(millis).padStart(3, '0')}`;
+    };
+
+    let srt = '';
+    for (let i = 0; i < captions.length; i++) {
+      const c = captions[i];
+      const startMs = Math.max(0, c.relativeTimeMs);
+      const nextTime = i + 1 < captions.length ? captions[i + 1].relativeTimeMs : startMs + 3000;
+      const endMs = Math.min(startMs + 7000, Math.max(startMs + 1500, nextTime));
+
+      const safeSpeaker = c.speaker.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
+      const safeText = c.text.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
+      srt += `${i + 1}\n`;
+      srt += `${formatSrtTime(startMs)} --> ${formatSrtTime(endMs)}\n`;
+      srt += `${safeSpeaker}: ${safeText}\n\n`;
+    }
+    return srt;
+  }
+
+  /**
+   * Generates structured Markdown meeting notes (.md) with metadata, attendance, and transcript.
+   */
+  public async generateMarkdown(
+    sessionId: string,
+    attendance?: AttendeeRecord[],
+    sessionEnd?: number
+  ): Promise<string> {
+    const [captions, session] = await Promise.all([
+      this.getCaptions(sessionId),
+      this.getSession(sessionId),
+    ]);
+
+    const startedAt = session?.startedAt || Date.now();
+    const endedAt = sessionEnd || session?.endedAt || Date.now();
+    const meetingTitle = session?.meetingId || 'Google Meet';
+    const attList = attendance && attendance.length > 0 ? attendance : (session?.attendance || []);
+
+    const formatShort = (ms: number): string => {
+      const totalSec = Math.max(0, Math.floor(ms / 1000));
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      return h > 0
+        ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+        : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    };
+
+    let md = `# Google Meet Notes — ${meetingTitle}\n\n`;
+    md += `- **Date:** ${new Date(startedAt).toLocaleString()}\n`;
+    md += `- **Duration:** ${formatShort(Math.max(0, endedAt - startedAt))}\n`;
+    md += `- **Session ID:** \`${sessionId}\`\n`;
+    md += `- **Attendees:** ${attList.length}\n\n`;
+
+    if (attList.length > 0) {
+      md += `## Attendees\n\n`;
+      md += `| Name | Spoke Count | Host |\n| --- | ---: | :---: |\n`;
+      for (const a of attList) {
+        const safeName = a.name.replace(/\|/g, '\\|');
+        md += `| ${safeName} | ${a.spokeCount || 0} | ${a.isHost ? 'Yes' : ''} |\n`;
+      }
+      md += `\n`;
+    }
+
+    md += `## Transcript\n\n`;
+    if (!captions.length) {
+      md += `_No captions recorded for this session._\n`;
+    } else {
+      for (const c of captions) {
+        md += `- **[${formatShort(c.relativeTimeMs)}] ${c.speaker}:** ${c.text}\n`;
+      }
+    }
+    return md;
+  }
+
+  /**
+   * Generates a structured JSON export with session metadata, attendees, and captions.
+   */
+  public async generateJSON(
+    sessionId: string,
+    attendance?: AttendeeRecord[],
+    sessionEnd?: number
+  ): Promise<string> {
+    const [captions, session] = await Promise.all([
+      this.getCaptions(sessionId),
+      this.getSession(sessionId),
+    ]);
+
+    const startedAt = session?.startedAt || Date.now();
+    const endedAt = sessionEnd || session?.endedAt || Date.now();
+    const attList = attendance && attendance.length > 0 ? attendance : (session?.attendance || []);
+
+    return JSON.stringify(
+      {
+        sessionId,
+        meetingId: session?.meetingId || 'google-meet',
+        startedAt,
+        endedAt,
+        durationMs: Math.max(0, endedAt - startedAt),
+        mimeType: session?.mimeType || 'video/webm',
+        attendees: attList,
+        captions: captions.map((c) => ({
+          relativeTimeMs: c.relativeTimeMs,
+          speaker: c.speaker,
+          text: c.text,
+        })),
+      },
+      null,
+      2
+    );
+  }
+
   // --- Attendance Management ---
 
   public async saveAttendance(sessionId: string, attendance: AttendeeRecord[]): Promise<void> {
@@ -376,7 +584,12 @@ class RecorderDatabase {
     sessionEnd?: number
   ): string {
     const escapeCSV = (val: any): string => {
-      const str = String(val ?? '').replace(/"/g, '""');
+      let raw = String(val ?? '');
+      // Prevent spreadsheet formula injection (=, +, -, @, tab, CR)
+      if (/^[=+\-@\t\r]/.test(raw)) {
+        raw = `'${raw}`;
+      }
+      const str = raw.replace(/"/g, '""');
       return `"${str}"`;
     };
 

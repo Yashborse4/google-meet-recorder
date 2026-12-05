@@ -6,9 +6,15 @@
 // - Real-time recording duration and session timer
 // - In-extension settings & preferences configuration
 
-import { recorderDB, SessionRecord } from './db';
+import {
+  recorderDB,
+  SessionRecord,
+  SUPPORTED_MEETING_URL_PATTERNS,
+  isSupportedMeetingUrl,
+  isWebexUrl,
+} from './db';
 import { fixWebmDuration } from './webmFix';
-import { getSettings, saveSettings, ExtensionSettings } from './settings';
+import { formatDownloadFilename, getSettings, saveSettings, ExtensionSettings } from './settings';
 
 // Recording UI elements
 const toggleMic = document.getElementById('toggle-mic-enable') as HTMLInputElement | null;
@@ -39,12 +45,29 @@ const btnSettingsBack = document.getElementById('btn-settings-back') as HTMLButt
 const settingSaveVideo = document.getElementById('setting-save-video') as HTMLInputElement | null;
 const settingSaveTxt = document.getElementById('setting-save-txt') as HTMLInputElement | null;
 const settingSaveVtt = document.getElementById('setting-save-vtt') as HTMLInputElement | null;
+const settingSaveSrt = document.getElementById('setting-save-srt') as HTMLInputElement | null;
+const settingSaveMd = document.getElementById('setting-save-md') as HTMLInputElement | null;
+const settingSaveJson = document.getElementById('setting-save-json') as HTMLInputElement | null;
 const settingSaveAttendance = document.getElementById('setting-save-attendance') as HTMLInputElement | null;
+const settingDownloadSubfolder = document.getElementById('setting-download-subfolder') as HTMLInputElement | null;
+const settingWebhookUrl = document.getElementById('setting-webhook-url') as HTMLInputElement | null;
 const settingVideoQuality = document.getElementById('setting-video-quality') as HTMLSelectElement | null;
 const settingAutoMic = document.getElementById('setting-auto-mic') as HTMLInputElement | null;
 const settingNoiseSuppression = document.getElementById('setting-noise-suppression') as HTMLInputElement | null;
 const settingAutoStop = document.getElementById('setting-auto-stop') as HTMLInputElement | null;
 const btnClearCache = document.getElementById('btn-clear-cache') as HTMLButtonElement | null;
+
+// Pre-flight health check elements
+const hcMeet = document.getElementById('hc-meet') as HTMLDivElement | null;
+const hcMeetVal = document.getElementById('hc-meet-val') as HTMLSpanElement | null;
+const hcMic = document.getElementById('hc-mic') as HTMLDivElement | null;
+const hcMicVal = document.getElementById('hc-mic-val') as HTMLSpanElement | null;
+const hcCaptions = document.getElementById('hc-captions') as HTMLDivElement | null;
+const hcCaptionsVal = document.getElementById('hc-captions-val') as HTMLSpanElement | null;
+const hcStorage = document.getElementById('hc-storage') as HTMLDivElement | null;
+const hcStorageVal = document.getElementById('hc-storage-val') as HTMLSpanElement | null;
+const lowDiskBanner = document.getElementById('low-disk-banner') as HTMLDivElement | null;
+const lowDiskMb = document.getElementById('low-disk-mb') as HTMLSpanElement | null;
 
 let liveTimerInterval: number | null = null;
 let currentEffectiveStart = 0;
@@ -183,18 +206,49 @@ async function initSettings() {
   if (settingSaveVideo) settingSaveVideo.checked = current.saveVideo;
   if (settingSaveTxt) settingSaveTxt.checked = current.saveTxtTranscript;
   if (settingSaveVtt) settingSaveVtt.checked = current.saveVttSubtitles;
+  if (settingSaveSrt) settingSaveSrt.checked = !!current.saveSrtSubtitles;
+  if (settingSaveMd) settingSaveMd.checked = !!current.saveMarkdownNotes;
+  if (settingSaveJson) settingSaveJson.checked = !!current.saveJsonExport;
   if (settingSaveAttendance) settingSaveAttendance.checked = !!current.saveAttendance;
+  if (settingDownloadSubfolder) settingDownloadSubfolder.value = current.downloadSubfolder || '';
+  if (settingWebhookUrl) settingWebhookUrl.value = current.webhookUrl || '';
   if (settingVideoQuality) settingVideoQuality.value = current.videoQuality;
   if (settingAutoMic) settingAutoMic.checked = current.autoMixMic;
   if (settingNoiseSuppression) settingNoiseSuppression.checked = current.noiseSuppression;
   if (settingAutoStop) settingAutoStop.checked = current.autoStopOnExit;
 
-  const saveCurrent = async () => {
+  const saveCurrent = async (fromTextInput = false) => {
+    const rawWebhook = (settingWebhookUrl?.value || '').trim();
+    if (rawWebhook) {
+      let validWebhook = false;
+      try {
+        const u = new URL(rawWebhook);
+        if (u.protocol === 'https:' || (u.protocol === 'http:' && u.hostname === 'localhost')) {
+          validWebhook = true;
+          if (!fromTextInput) {
+            const originPattern = `${u.origin}/*`;
+            await chrome.permissions?.request?.({ origins: [originPattern] }).catch(() => {});
+          }
+        }
+      } catch {}
+      if (!validWebhook) {
+        if (!fromTextInput) {
+          toast('Invalid webhook URL (must use https:// or http://localhost)');
+        }
+        return;
+      }
+    }
+
     const updated: ExtensionSettings = {
       saveVideo: settingSaveVideo ? settingSaveVideo.checked : true,
       saveTxtTranscript: settingSaveTxt ? settingSaveTxt.checked : true,
       saveVttSubtitles: settingSaveVtt ? settingSaveVtt.checked : true,
+      saveSrtSubtitles: settingSaveSrt ? settingSaveSrt.checked : false,
+      saveMarkdownNotes: settingSaveMd ? settingSaveMd.checked : false,
+      saveJsonExport: settingSaveJson ? settingSaveJson.checked : false,
       saveAttendance: settingSaveAttendance ? settingSaveAttendance.checked : false,
+      downloadSubfolder: (settingDownloadSubfolder?.value || '').trim(),
+      webhookUrl: rawWebhook,
       videoQuality: (settingVideoQuality?.value as any) || '1080p',
       autoMixMic: settingAutoMic ? settingAutoMic.checked : true,
       noiseSuppression: settingNoiseSuppression ? settingNoiseSuppression.checked : true,
@@ -206,13 +260,36 @@ async function initSettings() {
       updateMicDescription(settingAutoMic.checked);
       chrome.runtime.sendMessage({ type: 'MIC_SETTING_TOGGLED', enabled: settingAutoMic.checked }).catch(() => {});
     }
-    toast('Settings saved');
+    if (!fromTextInput) {
+      toast('Settings saved');
+    }
   };
 
-  [settingSaveVideo, settingSaveTxt, settingSaveVtt, settingSaveAttendance, settingAutoMic, settingNoiseSuppression, settingAutoStop].forEach(
-    (el) => el?.addEventListener('change', saveCurrent)
-  );
-  settingVideoQuality?.addEventListener('change', saveCurrent);
+  [
+    settingSaveVideo,
+    settingSaveTxt,
+    settingSaveVtt,
+    settingSaveSrt,
+    settingSaveMd,
+    settingSaveJson,
+    settingSaveAttendance,
+    settingAutoMic,
+    settingNoiseSuppression,
+    settingAutoStop,
+  ].forEach((el) => el?.addEventListener('change', () => { void saveCurrent(false); }));
+  settingVideoQuality?.addEventListener('change', () => { void saveCurrent(false); });
+  settingDownloadSubfolder?.addEventListener('change', () => { void saveCurrent(false); });
+  settingWebhookUrl?.addEventListener('change', () => { void saveCurrent(false); });
+
+  let textSaveTimer: number | null = null;
+  const scheduleTextSave = () => {
+    if (textSaveTimer) clearTimeout(textSaveTimer);
+    textSaveTimer = window.setTimeout(() => {
+      void saveCurrent(true);
+    }, 350);
+  };
+  settingDownloadSubfolder?.addEventListener('input', scheduleTextSave);
+  settingWebhookUrl?.addEventListener('input', scheduleTextSave);
 
   btnClearCache?.addEventListener('click', async () => {
     if (confirm('Clear all cached session recordings from local storage?')) {
@@ -222,8 +299,8 @@ async function initSettings() {
           const st = await chrome.runtime.sendMessage({ type: 'GET_RECORDING_STATUS' });
           if (st?.recording && st?.sessionId) activeSessionId = st.sessionId;
         } catch {}
-        const orphaned = await recorderDB.getOrphanedSessions();
-        for (const s of orphaned) {
+        const allSessions = await recorderDB.getAllSessions();
+        for (const s of allSessions) {
           if (s.sessionId !== activeSessionId) {
             await recorderDB.deleteSession(s.sessionId);
           }
@@ -305,58 +382,109 @@ recoverBtn?.addEventListener('click', async () => {
     const vttUrl = URL.createObjectURL(vttBlob);
     const txtUrl = URL.createObjectURL(txtBlob);
 
-    const suffix = sess.meetingId || 'recovered';
+    const suffix = (sess.meetingId || 'recovered').replace(/[/\\?%*:|"<>]/g, '-');
     const timestamp = Date.now();
     const ext = mime.includes('mp4') ? 'mp4' : 'webm';
 
     const recoverySettings = await getSettings();
+    const withFolder = (name: string) => formatDownloadFilename(name, recoverySettings.downloadSubfolder);
 
-    chrome.downloads.download({
-      url: videoUrl,
-      filename: `GoogleMeet-Recovered-${suffix}-${timestamp}.${ext}`,
-      saveAs: false,
-    }, () => {
-      let attUrl: string | null = null;
-      if (recoverySettings.saveTxtTranscript) {
-        chrome.downloads.download({
-          url: txtUrl,
-          filename: `GoogleMeet-Recovered-Transcript-${suffix}-${timestamp}.txt`,
-          saveAs: false,
-        });
-      }
+    const extraUrls: string[] = [];
 
-      if (recoverySettings.saveVttSubtitles) {
-        chrome.downloads.download({
-          url: vttUrl,
-          filename: `GoogleMeet-Recovered-Transcript-${suffix}-${timestamp}.vtt`,
-          saveAs: false,
-        });
-      }
+    await new Promise<void>((resolve, reject) => {
+      chrome.downloads.download({
+        url: videoUrl,
+        filename: withFolder(`GoogleMeet-Recovered-${suffix}-${timestamp}.${ext}`),
+        saveAs: false,
+      }, async () => {
+        if (chrome.runtime.lastError) {
+          URL.revokeObjectURL(videoUrl);
+          URL.revokeObjectURL(txtUrl);
+          URL.revokeObjectURL(vttUrl);
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
 
-      if (recoverySettings.saveAttendance && sess.attendance?.length) {
-        const attContent = recorderDB.generateAttendanceCSV(
-          sess.attendance,
-          suffix,
-          sess.startedAt,
-          sess.endedAt || Date.now()
-        );
-        const attBlob = new Blob([attContent], { type: 'text/csv;charset=utf-8' });
-        attUrl = URL.createObjectURL(attBlob);
-        chrome.downloads.download({
-          url: attUrl,
-          filename: `GoogleMeet-Recovered-Attendance-${suffix}-${timestamp}.csv`,
-          saveAs: false,
-        });
-      }
+        if (recoverySettings.saveTxtTranscript) {
+          chrome.downloads.download({
+            url: txtUrl,
+            filename: withFolder(`GoogleMeet-Recovered-Transcript-${suffix}-${timestamp}.txt`),
+            saveAs: false,
+          });
+        }
 
-      // Cleanup session from IndexedDB and revoke object URLs after downloads initiate
-      setTimeout(async () => {
-        URL.revokeObjectURL(videoUrl);
-        URL.revokeObjectURL(txtUrl);
-        URL.revokeObjectURL(vttUrl);
-        if (attUrl) URL.revokeObjectURL(attUrl);
-        await recorderDB.deleteSession(sess.sessionId);
-      }, 10000);
+        if (recoverySettings.saveVttSubtitles) {
+          chrome.downloads.download({
+            url: vttUrl,
+            filename: withFolder(`GoogleMeet-Recovered-Transcript-${suffix}-${timestamp}.vtt`),
+            saveAs: false,
+          });
+        }
+
+        if (recoverySettings.saveSrtSubtitles) {
+          const srtContent = await recorderDB.generateSRT(sess.sessionId);
+          if (srtContent) {
+            const srtUrl = URL.createObjectURL(new Blob([srtContent], { type: 'application/x-subrip' }));
+            extraUrls.push(srtUrl);
+            chrome.downloads.download({
+              url: srtUrl,
+              filename: withFolder(`GoogleMeet-Recovered-Transcript-${suffix}-${timestamp}.srt`),
+              saveAs: false,
+            });
+          }
+        }
+
+        if (recoverySettings.saveMarkdownNotes) {
+          const mdContent = await recorderDB.generateMarkdown(sess.sessionId, sess.attendance, sess.endedAt || timestamp);
+          const mdUrl = URL.createObjectURL(new Blob([mdContent], { type: 'text/markdown;charset=utf-8' }));
+          extraUrls.push(mdUrl);
+          chrome.downloads.download({
+            url: mdUrl,
+            filename: withFolder(`GoogleMeet-Recovered-Notes-${suffix}-${timestamp}.md`),
+            saveAs: false,
+          });
+        }
+
+        if (recoverySettings.saveJsonExport) {
+          const jsonContent = await recorderDB.generateJSON(sess.sessionId, sess.attendance, sess.endedAt || timestamp);
+          const jsonUrl = URL.createObjectURL(new Blob([jsonContent], { type: 'application/json;charset=utf-8' }));
+          extraUrls.push(jsonUrl);
+          chrome.downloads.download({
+            url: jsonUrl,
+            filename: withFolder(`GoogleMeet-Recovered-Session-${suffix}-${timestamp}.json`),
+            saveAs: false,
+          });
+        }
+
+        if (recoverySettings.saveAttendance && sess.attendance?.length) {
+          const attContent = recorderDB.generateAttendanceCSV(
+            sess.attendance,
+            suffix,
+            sess.startedAt,
+            sess.endedAt || timestamp
+          );
+          const attBlob = new Blob([attContent], { type: 'text/csv;charset=utf-8' });
+          const attUrl = URL.createObjectURL(attBlob);
+          extraUrls.push(attUrl);
+          chrome.downloads.download({
+            url: attUrl,
+            filename: withFolder(`GoogleMeet-Recovered-Attendance-${suffix}-${timestamp}.csv`),
+            saveAs: false,
+          });
+        }
+
+        // Delete immediately once downloads are handed off to Chrome so closing the popup doesn't leave stale recovery state
+        await recorderDB.deleteSession(sess.sessionId).catch(() => {});
+
+        setTimeout(() => {
+          URL.revokeObjectURL(videoUrl);
+          URL.revokeObjectURL(txtUrl);
+          URL.revokeObjectURL(vttUrl);
+          extraUrls.forEach((u) => URL.revokeObjectURL(u));
+        }, 10000);
+
+        resolve();
+      });
     });
 
     if (recoveryCard) recoveryCard.style.display = 'none';
@@ -383,7 +511,89 @@ discardBtn?.addEventListener('click', async () => {
   }
 });
 
-// Init: sync recording state, check mic, settings, and check for crashes
+async function runHealthCheck() {
+  const setChip = (chip: HTMLDivElement | null, valEl: HTMLSpanElement | null, text: string, state: 'ok' | 'warn' | 'idle') => {
+    if (valEl) valEl.textContent = text;
+    if (chip) {
+      chip.classList.remove('ok', 'warn');
+      if (state !== 'idle') chip.classList.add(state);
+    }
+  };
+
+  // 1. Storage quota check
+  try {
+    if (navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+        const freeBytes = Math.max(0, est.quota - est.usage);
+        const freeMB = Math.round(freeBytes / (1024 * 1024));
+        const freeLabel = freeMB >= 1024 ? `${(freeMB / 1024).toFixed(1)} GB` : `${freeMB} MB`;
+        const isLow = freeBytes < 500 * 1024 * 1024;
+        setChip(hcStorage, hcStorageVal, freeLabel, isLow ? 'warn' : 'ok');
+        if (isLow && lowDiskBanner && lowDiskMb) {
+          lowDiskMb.textContent = String(freeMB);
+          lowDiskBanner.style.display = 'block';
+        }
+      } else {
+        setChip(hcStorage, hcStorageVal, 'OK', 'ok');
+      }
+    }
+  } catch {
+    setChip(hcStorage, hcStorageVal, 'Unknown', 'idle');
+  }
+
+  // 2. Mic permission check
+  try {
+    let micGranted = false;
+    if ('permissions' in navigator) {
+      // @ts-ignore
+      const p = await (navigator as any).permissions.query({ name: 'microphone' });
+      micGranted = p.state === 'granted';
+    }
+    if (!micGranted) {
+      const stored = await chrome.storage.local.get('micPermissionGranted');
+      micGranted = !!stored?.micPermissionGranted;
+    }
+    setChip(hcMic, hcMicVal, micGranted ? 'Ready' : 'Prompt', micGranted ? 'ok' : 'warn');
+    if (hcMic) {
+      hcMic.style.cursor = micGranted ? 'default' : 'pointer';
+      hcMic.title = micGranted ? 'Microphone permission granted' : 'Click to grant microphone permission';
+      hcMic.onclick = micGranted ? null : () => { void openMicSetupTab(); };
+    }
+  } catch {
+    setChip(hcMic, hcMicVal, 'Unknown', 'idle');
+  }
+
+  // 3. Meeting tab (Google Meet / Cisco Webex) & Captions check
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab?.id && isSupportedMeetingUrl(activeTab.url)) {
+      const platformLabel = isWebexUrl(activeTab.url) ? 'Webex Tab' : 'Meet Tab';
+      const diag = await new Promise<any>((resolve) => {
+        chrome.tabs.sendMessage(activeTab.id!, { type: 'GET_DIAGNOSTICS' }, (r) => {
+          if (chrome.runtime.lastError || !r) resolve(null);
+          else resolve(r);
+        });
+        setTimeout(() => resolve(null), 800);
+      });
+      if (diag?.ok) {
+        setChip(hcMeet, hcMeetVal, diag.inCall ? 'In Call' : 'Lobby', diag.inCall ? 'ok' : 'warn');
+        setChip(hcCaptions, hcCaptionsVal, diag.captionsEnabled ? 'On' : 'Off', diag.captionsEnabled ? 'ok' : 'warn');
+      } else {
+        setChip(hcMeet, hcMeetVal, platformLabel, 'ok');
+        setChip(hcCaptions, hcCaptionsVal, 'Unknown', 'idle');
+      }
+    } else {
+      setChip(hcMeet, hcMeetVal, 'No Call', 'warn');
+      setChip(hcCaptions, hcCaptionsVal, '--', 'idle');
+    }
+  } catch {
+    setChip(hcMeet, hcMeetVal, 'Unknown', 'idle');
+    setChip(hcCaptions, hcCaptionsVal, '--', 'idle');
+  }
+}
+
+// Init: sync recording state, check mic, settings, health, and check for crashes
 void (async () => {
   let activeSessionId: string | null = null;
   try {
@@ -398,6 +608,7 @@ void (async () => {
   syncMicState().catch(() => {});
   checkOrphanedRecordings(activeSessionId).catch(() => {});
   initSettings().catch(() => {});
+  runHealthCheck().catch(() => {});
 })();
 
 // Listen for background state broadcasts
@@ -407,13 +618,19 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
   if (msg?.type === 'RECORDING_SAVED') {
     toast(`Video saved: ${msg.filename || 'recording.webm'}`);
-    setUI(false);
   }
   if (msg?.type === 'TRANSCRIPT_SAVED') {
     toast(`Transcript saved: ${msg.filename || 'transcript.txt'}`);
   }
   if (msg?.type === 'ATTENDANCE_SAVED') {
     toast(`Attendance saved: ${msg.filename || 'attendance.csv'}`);
+  }
+  if (msg?.type === 'LOW_DISK_WARNING') {
+    if (lowDiskBanner && lowDiskMb) {
+      lowDiskMb.textContent = String(msg.availableMB ?? 0);
+      lowDiskBanner.style.display = 'block';
+    }
+    toast(`Low disk space: ${msg.availableMB ?? 0} MB free`);
   }
   if (msg?.type === 'MIC_PERMISSION_GRANTED') {
     if (toggleMic) toggleMic.checked = true;
@@ -491,16 +708,18 @@ startBtn?.addEventListener('click', async () => {
     if (!tab?.id) throw new Error('No active tab found.');
     const activeTabId = tab.id;
 
-    if (tab.url && !tab.url.includes('meet.google.com')) {
-      throw new Error('Please switch to your Google Meet call tab before starting recording.');
+    if (tab.url && !isSupportedMeetingUrl(tab.url)) {
+      throw new Error('Please switch to your Google Meet or Cisco Webex tab before starting recording.');
     }
 
     // Reset content script transcript buffer
     await chrome.tabs.sendMessage(activeTabId, { type: 'RESET_TRANSCRIPT' }).catch(() => {});
 
-    // Obtain mediaStreamId directly under user gesture in the popup
+    // Obtain mediaStreamId directly under user gesture in the popup;
+    // if desktopCapture fallback is needed, delegate to background so popup closure on picker focus doesn't abort start.
     let streamId: string | undefined;
     let source: 'tab' | 'desktop' = 'tab';
+    let preferDesktop = false;
 
     try {
       streamId = await new Promise<string>((resolve, reject) => {
@@ -514,10 +733,6 @@ startBtn?.addEventListener('click', async () => {
       });
       source = 'tab';
     } catch (tabErr: any) {
-      // "Cannot capture a tab with an active stream" means the tab is already being
-      // captured — likely the offscreen document is still alive after a service worker
-      // restart that wiped in-memory state. Re-query the background and sync the UI
-      // instead of showing the desktop-capture picker.
       const errMsg: string = tabErr?.message || String(tabErr);
       if (errMsg.toLowerCase().includes('active stream')) {
         console.warn('[popup] tabCapture: tab already has active stream — cleaning up orphaned stream and retrying');
@@ -538,28 +753,12 @@ startBtn?.addEventListener('click', async () => {
           });
           source = 'tab';
         } catch (retryErr: any) {
-          console.warn('[popup] tabCapture retry failed, trying desktopCapture prompt:', retryErr);
-          streamId = await new Promise<string>((resolve, reject) => {
-            chrome.desktopCapture.chooseDesktopMedia(['tab', 'audio'], tab, (id?: string) => {
-              const err = chrome.runtime.lastError;
-              if (err) return reject(new Error(err.message));
-              if (!id) return reject(new Error('Sharing was cancelled'));
-              resolve(id);
-            });
-          });
-          source = 'desktop';
+          console.warn('[popup] tabCapture retry failed, delegating desktopCapture prompt to background:', retryErr);
+          preferDesktop = true;
         }
       } else {
-        console.warn('[popup] tabCapture.getMediaStreamId failed, trying desktopCapture prompt:', tabErr);
-        streamId = await new Promise<string>((resolve, reject) => {
-          chrome.desktopCapture.chooseDesktopMedia(['tab', 'audio'], tab, (id?: string) => {
-            const err = chrome.runtime.lastError;
-            if (err) return reject(new Error(err.message));
-            if (!id) return reject(new Error('Sharing was cancelled'));
-            resolve(id);
-          });
-        });
-        source = 'desktop';
+        console.warn('[popup] tabCapture.getMediaStreamId failed, delegating desktopCapture prompt to background:', tabErr);
+        preferDesktop = true;
       }
     }
 
@@ -568,6 +767,7 @@ startBtn?.addEventListener('click', async () => {
       tabId: activeTabId,
       streamId,
       source,
+      preferDesktop,
     });
 
     if (!resp) throw new Error('No response from background service worker');
@@ -578,7 +778,9 @@ startBtn?.addEventListener('click', async () => {
     }
     if (resp.ok === false) throw new Error(resp.error || 'Failed to start recording');
 
-    setUI(true);
+    const startedAt = typeof resp.startedAt === 'number' && resp.startedAt > 0 ? resp.startedAt : Date.now();
+    const realStart = typeof resp.realStartTime === 'number' && resp.realStartTime > 0 ? resp.realStartTime : startedAt;
+    setUI(true, startedAt, false, realStart, false);
     toast('Recording started');
   } catch (e: any) {
     console.error('[popup] START_RECORDING error', e);
@@ -599,6 +801,7 @@ stopBtn?.addEventListener('click', async () => {
     const resp = await chrome.runtime.sendMessage({ type: 'STOP_RECORDING' });
     if (!resp) throw new Error('No response from background service worker');
     if (resp.ok === false) throw new Error(resp.error || 'Failed to stop recording');
+    setUI(false);
     toast('Stopping and compiling recording…');
   } catch (e: any) {
     console.error('[popup] STOP_RECORDING error', e);
@@ -615,8 +818,9 @@ pauseBtn?.addEventListener('click', async () => {
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'PAUSE_RECORDING' });
     if (!resp?.ok) throw new Error(resp?.error || 'Failed to pause');
-  } catch (e) {
+  } catch (e: any) {
     console.error(e);
+    toast(e?.message || 'Failed to pause recording');
   } finally {
     inFlight = false;
   }
@@ -628,8 +832,9 @@ resumeBtn?.addEventListener('click', async () => {
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'RESUME_RECORDING' });
     if (!resp?.ok) throw new Error(resp?.error || 'Failed to resume');
-  } catch (e) {
+  } catch (e: any) {
     console.error(e);
+    toast(e?.message || 'Failed to resume recording');
   } finally {
     inFlight = false;
   }
@@ -649,12 +854,12 @@ btnDownloadAttendance?.addEventListener('click', async () => {
   `;
 
   try {
-    // 1. Check active tab or query open Google Meet tabs
+    // 1. Check active tab or query open supported meeting tabs (Google Meet / Cisco Webex)
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    let targetTab = activeTab?.url && activeTab.url.includes('meet.google.com') ? activeTab : null;
+    let targetTab = activeTab?.url && isSupportedMeetingUrl(activeTab.url) ? activeTab : null;
 
     if (!targetTab) {
-      const meetTabs = await chrome.tabs.query({ url: 'https://meet.google.com/*' });
+      const meetTabs = await chrome.tabs.query({ url: SUPPORTED_MEETING_URL_PATTERNS });
       if (meetTabs.length > 0) targetTab = meetTabs[0];
     }
 

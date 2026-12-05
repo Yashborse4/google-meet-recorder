@@ -5,18 +5,39 @@ export interface ExtensionSettings {
   saveVideo: boolean;
   saveTxtTranscript: boolean;
   saveVttSubtitles: boolean;
+  saveSrtSubtitles: boolean;
+  saveMarkdownNotes: boolean;
+  saveJsonExport: boolean;
   saveAttendance: boolean;
+  downloadSubfolder: string;
+  webhookUrl: string;
   videoQuality: '1080p' | '720p' | 'max';
   autoMixMic: boolean;
   noiseSuppression: boolean;
   autoStopOnExit: boolean;
 }
 
+export function formatDownloadFilename(filename: string, subfolder?: string): string {
+  const cleanFile = filename.replace(/[/\\?%*:|"<>]/g, '-').replace(/\s+/g, '_');
+  if (!subfolder) return cleanFile;
+  const cleanFolder = subfolder
+    .split(/[/\\]+/)
+    .map((seg) => seg.replace(/[/\\?%*:|"<>]/g, '-').replace(/^\.+|\.+$/g, '').trim())
+    .filter((s) => s && s !== '.' && s !== '..')
+    .join('/');
+  return cleanFolder ? `${cleanFolder}/${cleanFile}` : cleanFile;
+}
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   saveVideo: true,
   saveTxtTranscript: true,
   saveVttSubtitles: true,
+  saveSrtSubtitles: false,
+  saveMarkdownNotes: false,
+  saveJsonExport: false,
   saveAttendance: false, // Off by default to avoid unexpected extra file downloads
+  downloadSubfolder: '',
+  webhookUrl: '',
   videoQuality: '1080p',
   autoMixMic: true,
   noiseSuppression: true,

@@ -6,7 +6,13 @@
 // - Google Meet state forwarding (Mute Sync, Captions, Disconnect)
 // - Auto-finalization when recorded tab closes
 
-import { getSettings } from './settings';
+import { formatDownloadFilename, getSettings } from './settings';
+import {
+  SUPPORTED_MEETING_URL_PATTERNS,
+  isSupportedMeetingUrl,
+  isWebexUrl,
+  extractMeetingIdFromUrl,
+} from './db';
 
 let offscreenPort: chrome.runtime.Port | null = null;
 let offscreenReady = false;
@@ -19,7 +25,10 @@ let activeRecordingStartTime = 0;
 let activeRecordingRealStartTime = 0;
 let isWaitingForRejoin = false;
 let autoPausedForRejoin = false;
+let rejoinDeadline = 0;
+let enteringRejoinWait = false;
 let rejoinGraceTimer: ReturnType<typeof setTimeout> | null = null;
+let keepAwakeTabId: number | null = null;
 const closingTabIds = new Set<number>();
 const savedSessionIds = new Set<string>();
 
@@ -29,23 +38,7 @@ function bglog(...a: any[]) {
 }
 
 function extractMeetingId(urlStr?: string): string | null {
-  if (!urlStr) return null;
-  try {
-    const u = new URL(urlStr);
-    if (!u.hostname.includes('meet.google.com')) return null;
-    const path = u.pathname.replace(/^\/+|\/+$/g, '');
-    if (!path || path === 'landing' || path === 'new' || path.startsWith('_meet')) {
-      return null;
-    }
-    const parts = path.split('/');
-    const code = parts[parts.length - 1];
-    if (code && code.length >= 3 && code !== 'landing') {
-      return code;
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return extractMeetingIdFromUrl(urlStr);
 }
 
 function setBadge(recording: boolean, paused: boolean = false) {
@@ -95,6 +88,7 @@ function broadcastState(recording: boolean, extra?: Record<string, any>) {
     if (recording) {
       chrome.power?.requestKeepAwake('display');
       if (typeof activeRecordingTabId === 'number') {
+        keepAwakeTabId = activeRecordingTabId;
         chrome.tabs.update(activeRecordingTabId, { autoDiscardable: false }).catch(() => {});
       }
       if (!heartbeatTimer) {
@@ -106,9 +100,11 @@ function broadcastState(recording: boolean, extra?: Record<string, any>) {
       }
     } else {
       chrome.power?.releaseKeepAwake();
-      if (typeof activeRecordingTabId === 'number') {
-        chrome.tabs.update(activeRecordingTabId, { autoDiscardable: true }).catch(() => {});
+      const tabToRestore = typeof activeRecordingTabId === 'number' ? activeRecordingTabId : keepAwakeTabId;
+      if (typeof tabToRestore === 'number') {
+        chrome.tabs.update(tabToRestore, { autoDiscardable: true }).catch(() => {});
       }
+      keepAwakeTabId = null;
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
@@ -134,8 +130,8 @@ function broadcastState(recording: boolean, extra?: Record<string, any>) {
   // Broadcast to popup / extension contexts
   chrome.runtime.sendMessage(payload).catch(() => {});
 
-  // Broadcast to all Google Meet tabs for native UI feedback
-  chrome.tabs.query({ url: 'https://meet.google.com/*' }, (tabs) => {
+  // Broadcast to all supported meeting tabs (Google Meet & Cisco Webex) for native UI feedback
+  chrome.tabs.query({ url: SUPPORTED_MEETING_URL_PATTERNS }, (tabs) => {
     tabs.forEach((t) => {
       if (typeof t.id === 'number') {
         const tabId = t.id;
@@ -162,39 +158,52 @@ async function hasOffscreenContext(): Promise<boolean> {
   }
 }
 
+let ensuringOffscreenPromise: Promise<void> | null = null;
+
 async function ensureOffscreen(): Promise<void> {
-  const have = await hasOffscreenContext();
-  if (!have) {
-    bglog('Creating offscreen document…');
-    await chrome.offscreen.createDocument({
-      url: chrome.runtime.getURL('offscreen.html'),
-      reasons: ['BLOBS', 'AUDIO_PLAYBACK', 'USER_MEDIA'] as any[],
-      justification: 'Record tab audio+video in offscreen using MediaRecorder and Web Audio API',
-    });
-  }
+  if (offscreenPort && offscreenReady) return;
+  if (ensuringOffscreenPromise) return ensuringOffscreenPromise;
 
-  for (let i = 0; i < 30 && !(offscreenPort && offscreenReady); i++) {
-    try {
-      const res = await chrome.runtime.sendMessage({ type: 'OFFSCREEN_PING' });
-      if (res?.ok) {
-        bglog('Offscreen responded to PING');
-        break;
-      }
-    } catch {}
-    await wait(100);
-  }
+  ensuringOffscreenPromise = (async () => {
+    const have = await hasOffscreenContext();
+    if (!have) {
+      bglog('Creating offscreen document…');
+      await chrome.offscreen.createDocument({
+        url: chrome.runtime.getURL('offscreen.html'),
+        reasons: ['BLOBS', 'AUDIO_PLAYBACK', 'USER_MEDIA'] as any[],
+        justification: 'Record tab audio+video in offscreen using MediaRecorder and Web Audio API',
+      });
+    }
 
-  if (!(offscreenPort && offscreenReady)) {
-    try {
-      await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CONNECT' });
-    } catch {}
-  }
+    for (let i = 0; i < 30 && !(offscreenPort && offscreenReady); i++) {
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'OFFSCREEN_PING' });
+        if (res?.ok) {
+          bglog('Offscreen responded to PING');
+          break;
+        }
+      } catch {}
+      await wait(100);
+    }
 
-  for (let i = 0; i < 100; i++) {
-    if (offscreenPort && offscreenReady) return;
-    await wait(100);
+    if (!(offscreenPort && offscreenReady)) {
+      try {
+        await chrome.runtime.sendMessage({ type: 'OFFSCREEN_CONNECT' });
+      } catch {}
+    }
+
+    for (let i = 0; i < 100; i++) {
+      if (offscreenPort && offscreenReady) return;
+      await wait(100);
+    }
+    throw new Error('Offscreen document did not become ready in time');
+  })();
+
+  try {
+    await ensuringOffscreenPromise;
+  } finally {
+    ensuringOffscreenPromise = null;
   }
-  throw new Error('Offscreen document did not become ready in time');
 }
 
 async function claimSaveKey(saveKey: string): Promise<boolean> {
@@ -225,126 +234,112 @@ async function handleOffscreenSave(msg: any): Promise<void> {
     return;
   }
 
-  const sanitize = (name: string) => name.replace(/[/\\?%*:|"<>]/g, '-').replace(/\s+/g, '_');
+  const settings = await getSettings();
+  const sanitize = (name: string) => formatDownloadFilename(name, settings.downloadSubfolder);
   const videoFilename = sanitize(msg.videoFilename || `GoogleMeet-Recording-${Date.now()}.webm`);
   const txtFilename = sanitize(msg.txtFilename || `GoogleMeet-Transcript-${Date.now()}.txt`);
   const vttFilename = sanitize(msg.vttFilename || `GoogleMeet-Transcript-${Date.now()}.vtt`);
+  const srtFilename = sanitize(msg.srtFilename || `GoogleMeet-Transcript-${Date.now()}.srt`);
+  const mdFilename = sanitize(msg.mdFilename || `GoogleMeet-Notes-${Date.now()}.md`);
+  const jsonFilename = sanitize(msg.jsonFilename || `GoogleMeet-Session-${Date.now()}.json`);
   const attendanceFilename = sanitize(msg.attendanceFilename || `GoogleMeet-Attendance-${Date.now()}.csv`);
 
   bglog('OFFSCREEN_SAVE received: video =', videoFilename, ', transcript =', txtFilename, ', attendance =', attendanceFilename);
 
-  const settings = await getSettings();
+  const downloadWithFallback = (
+    primaryUrl: string | undefined,
+    fallbackUrl: string | undefined,
+    filename: string,
+    label: string,
+    notifyType?: string
+  ) => {
+    const url = primaryUrl || fallbackUrl;
+    if (!url) return;
+    chrome.downloads.download({ url, filename, saveAs: false }, (id) => {
+      if (chrome.runtime.lastError) {
+        bglog(`${label} download error:`, chrome.runtime.lastError.message);
+        if (fallbackUrl && url !== fallbackUrl) {
+          chrome.downloads.download({ url: fallbackUrl, filename, saveAs: false }, (retryId) => {
+            if (chrome.runtime.lastError) {
+              bglog(`${label} data URL fallback also failed:`, chrome.runtime.lastError.message);
+            } else {
+              bglog(`${label} download (fallback) initiated, id=${retryId}`);
+              if (notifyType) chrome.runtime.sendMessage({ type: notifyType, filename }).catch(() => {});
+            }
+          });
+        }
+      } else {
+        bglog(`${label} download initiated, id=${id}`);
+        if (notifyType) chrome.runtime.sendMessage({ type: notifyType, filename }).catch(() => {});
+      }
+    });
+  };
 
   const downloadTranscripts = () => {
-    // 1. Download readable plain-text transcript (.txt)
-    // Prefer blob URL: data URLs can exceed Chromium's ~2MB limit on long meetings
-    const txtUrl = msg.txtBlobUrl || msg.txtDataUrl;
-    if (txtUrl && settings.saveTxtTranscript) {
-      chrome.downloads.download(
-        {
-          url: txtUrl,
-          filename: txtFilename,
-          saveAs: false,
-        },
-        (txtId) => {
-          if (chrome.runtime.lastError) {
-            bglog('TXT transcript download error:', chrome.runtime.lastError.message);
-            if (msg.txtDataUrl && txtUrl !== msg.txtDataUrl) {
-              bglog('Retrying TXT download with data URL fallback...');
-              chrome.downloads.download(
-                { url: msg.txtDataUrl, filename: txtFilename, saveAs: false },
-                (retryId) => {
-                  if (chrome.runtime.lastError) {
-                    bglog('TXT data URL fallback also failed:', chrome.runtime.lastError.message);
-                  } else {
-                    bglog(`TXT transcript download (fallback) initiated, id=${retryId}`);
-                    chrome.runtime.sendMessage({ type: 'TRANSCRIPT_SAVED', filename: txtFilename }).catch(() => {});
-                  }
-                }
-              );
-            }
-          } else {
-            bglog(`TXT transcript download initiated, id=${txtId}`);
-            chrome.runtime.sendMessage({ type: 'TRANSCRIPT_SAVED', filename: txtFilename }).catch(() => {});
-          }
-        }
-      );
+    if (settings.saveTxtTranscript) {
+      downloadWithFallback(msg.txtBlobUrl, msg.txtDataUrl, txtFilename, 'TXT transcript', 'TRANSCRIPT_SAVED');
     }
-
-    // 2. Download WebVTT subtitle track (.vtt)
-    const vttUrl = msg.vttBlobUrl || msg.vttDataUrl;
-    if (vttUrl && settings.saveVttSubtitles) {
-      chrome.downloads.download(
-        {
-          url: vttUrl,
-          filename: vttFilename,
-          saveAs: false,
-        },
-        (vttId) => {
-          if (chrome.runtime.lastError) {
-            bglog('VTT subtitle download error:', chrome.runtime.lastError.message);
-            if (msg.vttDataUrl && vttUrl !== msg.vttDataUrl) {
-              bglog('Retrying VTT download with data URL fallback...');
-              chrome.downloads.download(
-                { url: msg.vttDataUrl, filename: vttFilename, saveAs: false },
-                (retryId) => {
-                  if (chrome.runtime.lastError) {
-                    bglog('VTT data URL fallback also failed:', chrome.runtime.lastError.message);
-                  } else {
-                    bglog(`VTT subtitle download (fallback) initiated, id=${retryId}`);
-                  }
-                }
-              );
-            }
-          } else {
-            bglog(`VTT subtitle download initiated, id=${vttId}`);
-          }
-        }
-      );
+    if (settings.saveVttSubtitles) {
+      downloadWithFallback(msg.vttBlobUrl, msg.vttDataUrl, vttFilename, 'VTT subtitle');
     }
-
-    // 3. Download Attendance Excel Sheet (.csv) if enabled in settings (default: off)
-    const attendanceUrl = msg.attendanceBlobUrl || msg.attendanceDataUrl;
-    if (attendanceUrl && settings.saveAttendance) {
-      chrome.downloads.download(
-        {
-          url: attendanceUrl,
-          filename: attendanceFilename,
-          saveAs: false,
-        },
-        (attId) => {
-          if (chrome.runtime.lastError) {
-            bglog('Attendance sheet download error:', chrome.runtime.lastError.message);
-            if (msg.attendanceDataUrl && attendanceUrl !== msg.attendanceDataUrl) {
-              chrome.downloads.download(
-                { url: msg.attendanceDataUrl, filename: attendanceFilename, saveAs: false },
-                (retryId) => {
-                  if (!chrome.runtime.lastError) {
-                    bglog(`Attendance sheet (fallback) initiated, id=${retryId}`);
-                    chrome.runtime.sendMessage({ type: 'ATTENDANCE_SAVED', filename: attendanceFilename }).catch(() => {});
-                  }
-                }
-              );
-            }
-          } else {
-            bglog(`Attendance sheet download initiated, id=${attId}`);
-            chrome.runtime.sendMessage({ type: 'ATTENDANCE_SAVED', filename: attendanceFilename }).catch(() => {});
-          }
-        }
+    if (settings.saveSrtSubtitles) {
+      downloadWithFallback(msg.srtBlobUrl, msg.srtDataUrl, srtFilename, 'SRT subtitle');
+    }
+    if (settings.saveMarkdownNotes) {
+      downloadWithFallback(msg.mdBlobUrl, msg.mdDataUrl, mdFilename, 'Markdown notes');
+    }
+    if (settings.saveJsonExport) {
+      downloadWithFallback(msg.jsonBlobUrl, msg.jsonDataUrl, jsonFilename, 'JSON export');
+    }
+    if (settings.saveAttendance) {
+      downloadWithFallback(
+        msg.attendanceBlobUrl,
+        msg.attendanceDataUrl,
+        attendanceFilename,
+        'Attendance sheet',
+        'ATTENDANCE_SAVED'
       );
     }
   };
 
+  // Optional Webhook Notification
+  if (settings.webhookUrl) {
+    try {
+      const parsed = new URL(settings.webhookUrl.trim());
+      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && parsed.hostname === 'localhost')) {
+        void fetch(parsed.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            event: 'meeting_recorded',
+            sessionId: msg.sessionId,
+            meetingId: msg.meetingId || 'google-meet',
+            startedAt: msg.startedAt,
+            endedAt: msg.endedAt,
+            durationMs: msg.durationMs,
+            attendeeCount: msg.attendeeCount ?? 0,
+            transcriptPreview: msg.transcriptPreview || '',
+          }),
+        }).catch((err) => bglog('Webhook POST failed:', err));
+      }
+    } catch {}
+  }
+
   let activeDownloadId: number | null = null;
-  const cleanupSession = () => {
-    const revokePayload = {
+  const cleanupSession = (deleteFromDb: boolean) => {
+    const revokePayload: Record<string, any> = {
       type: 'REVOKE_BLOB_URL',
-      sessionId: msg.sessionId,
       videoBlobUrl: msg.videoBlobUrl,
       txtBlobUrl: msg.txtBlobUrl,
       vttBlobUrl: msg.vttBlobUrl,
+      srtBlobUrl: msg.srtBlobUrl,
+      mdBlobUrl: msg.mdBlobUrl,
+      jsonBlobUrl: msg.jsonBlobUrl,
       attendanceBlobUrl: msg.attendanceBlobUrl,
     };
+    if (deleteFromDb && msg.sessionId) {
+      revokePayload.sessionId = msg.sessionId;
+    }
     try {
       offscreenPort?.postMessage(revokePayload);
     } catch {}
@@ -353,6 +348,7 @@ async function handleOffscreenSave(msg: any): Promise<void> {
     } catch {}
   };
 
+  let videoDownloadFailed = false;
   if (msg.videoBlobUrl && settings.saveVideo) {
     await new Promise<void>((resolve) => {
       chrome.downloads.download(
@@ -363,6 +359,7 @@ async function handleOffscreenSave(msg: any): Promise<void> {
         },
         (downloadId) => {
           if (chrome.runtime.lastError) {
+            videoDownloadFailed = true;
             bglog('Video download error:', chrome.runtime.lastError.message);
           } else {
             activeDownloadId = downloadId ?? null;
@@ -378,24 +375,26 @@ async function handleOffscreenSave(msg: any): Promise<void> {
     downloadTranscripts();
   }
 
-  // Track completion for safe memory cleanup
+  // Track completion for safe memory and IndexedDB cleanup
   if (activeDownloadId !== null && chrome.downloads?.onChanged) {
     const targetId = activeDownloadId;
     const downloadListener = (delta: chrome.downloads.DownloadDelta) => {
-      if (delta.id === targetId) {
-        if (delta.state && (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
-          setTimeout(cleanupSession, 10000);
+      if (delta.id === targetId && delta.state) {
+        if (delta.state.current === 'complete') {
           chrome.downloads.onChanged.removeListener(downloadListener);
+          setTimeout(() => cleanupSession(true), 10000);
+        } else if (delta.state.current === 'interrupted') {
+          chrome.downloads.onChanged.removeListener(downloadListener);
+          // Keep IndexedDB session intact on interrupted download so user can recover it
+          setTimeout(() => cleanupSession(false), 10000);
         }
       }
     };
     chrome.downloads.onChanged.addListener(downloadListener);
   } else {
-    setTimeout(cleanupSession, 10000);
+    // If video download failed, revoke blob URLs but preserve IndexedDB session for recovery
+    setTimeout(() => cleanupSession(!videoDownloadFailed), 10000);
   }
-
-  // Fallback cleanup timer (5 minutes)
-  setTimeout(cleanupSession, 300000);
 }
 
 // Service Worker Port Keep-Alive
@@ -424,6 +423,7 @@ chrome.runtime.onConnect.addListener((port) => {
           activeRecordingRealStartTime = 0;
           isWaitingForRejoin = false;
           autoPausedForRejoin = false;
+          rejoinDeadline = 0;
           if (rejoinGraceTimer) {
             clearTimeout(rejoinGraceTimer);
             rejoinGraceTimer = null;
@@ -463,12 +463,29 @@ chrome.runtime.onConnect.addListener((port) => {
       if (msg.meetingId) activeRecordingMeetingId = msg.meetingId;
       if (msg.startedAt) activeRecordingStartTime = msg.startedAt;
       if (msg.realStartTime) activeRecordingRealStartTime = msg.realStartTime;
+      if (isWaitingForRejoin && rejoinDeadline > 0 && Date.now() >= rejoinDeadline && !stoppingRecordingPromise) {
+        void (async () => {
+          const settings = await getSettings();
+          if (settings.autoStopOnExit) {
+            bglog('Rejoin deadline elapsed during keepalive; finalizing recording...');
+            await stopAndSaveRecording();
+          }
+        })();
+      }
       return;
     }
 
-    // Multi-file downloads (Video WebM/MP4 + Plain Text .txt transcript + WebVTT subtitles + Excel Attendance .csv)
+    // Multi-file downloads (Video WebM/MP4 + Plain Text .txt + WebVTT + SRT + Markdown + JSON + Attendance .csv)
     if (msg?.type === 'OFFSCREEN_SAVE') {
       void handleOffscreenSave(msg);
+    }
+
+    if (msg?.type === 'LOW_DISK_WARNING') {
+      const targetTab = typeof msg.tabId === 'number' ? msg.tabId : activeRecordingTabId;
+      if (typeof targetTab === 'number') {
+        chrome.tabs.sendMessage(targetTab, msg).catch(() => {});
+      }
+      chrome.runtime.sendMessage(msg).catch(() => {});
     }
   });
 
@@ -483,7 +500,8 @@ chrome.runtime.onConnect.addListener((port) => {
 
 function postToOffscreen(msg: any): Promise<any> {
   return new Promise((resolve, reject) => {
-    if (!offscreenPort) return reject(new Error('Offscreen port not connected'));
+    const port = offscreenPort;
+    if (!port) return reject(new Error('Offscreen port not connected'));
     const id = Math.random().toString(36).slice(2);
     msg.__id = id;
 
@@ -497,7 +515,8 @@ function postToOffscreen(msg: any): Promise<any> {
         timeoutId = null;
       }
       try {
-        offscreenPort?.onMessage.removeListener(listener);
+        port.onMessage.removeListener(listener);
+        port.onDisconnect.removeListener(disconnectListener);
       } catch {}
     };
 
@@ -508,10 +527,16 @@ function postToOffscreen(msg: any): Promise<any> {
       }
     };
 
-    offscreenPort.onMessage.addListener(listener);
+    const disconnectListener = () => {
+      cleanup();
+      reject(new Error('Offscreen port disconnected'));
+    };
+
+    port.onMessage.addListener(listener);
+    port.onDisconnect.addListener(disconnectListener);
 
     try {
-      offscreenPort.postMessage(msg);
+      port.postMessage(msg);
     } catch (e) {
       cleanup();
       reject(new Error(`Failed to post to offscreen: ${e}`));
@@ -537,7 +562,7 @@ async function hydrateStateIfNeeded(): Promise<void> {
     if (!sessionStorage?.get) return;
     const stored: any = await new Promise((resolve) => {
       sessionStorage.get(
-        ['recording', 'paused', 'sessionId', 'startedAt', 'realStartTime', 'tabId', 'meetingId', 'waitingForRejoin', 'autoPausedForRejoin'],
+        ['recording', 'paused', 'sessionId', 'startedAt', 'realStartTime', 'tabId', 'meetingId', 'waitingForRejoin', 'autoPausedForRejoin', 'rejoinDeadline'],
         (r: any) => resolve(r || {})
       );
     });
@@ -551,6 +576,7 @@ async function hydrateStateIfNeeded(): Promise<void> {
       if (stored.meetingId) activeRecordingMeetingId = stored.meetingId;
       if (typeof stored.waitingForRejoin === 'boolean') isWaitingForRejoin = stored.waitingForRejoin;
       if (typeof stored.autoPausedForRejoin === 'boolean') autoPausedForRejoin = stored.autoPausedForRejoin;
+      if (typeof stored.rejoinDeadline === 'number') rejoinDeadline = stored.rejoinDeadline;
     }
   } catch {}
 
@@ -622,7 +648,7 @@ async function getStreamIdForTab(tabId: number, preferDesktop: boolean = false):
 chrome.commands?.onCommand.addListener(async (command) => {
   if (command === 'toggle-recording') {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !tab.url?.includes('meet.google.com')) return;
+    if (!tab?.id || !isSupportedMeetingUrl(tab.url)) return;
     const tabId = tab.id;
 
     await hydrateStateIfNeeded();
@@ -646,11 +672,13 @@ async function clearRejoinWaitState(resumeIfAutoPaused = false) {
   const shouldResume = resumeIfAutoPaused && (autoPausedForRejoin || isWaitingForRejoin);
   isWaitingForRejoin = false;
   autoPausedForRejoin = false;
+  rejoinDeadline = 0;
 
   try {
     (chrome.storage as any)?.session?.set?.({
       waitingForRejoin: false,
       autoPausedForRejoin: false,
+      rejoinDeadline: 0,
     });
   } catch {}
 
@@ -669,86 +697,116 @@ async function clearRejoinWaitState(resumeIfAutoPaused = false) {
   }
 }
 
+let isStartingRecording = false;
+let stoppingRecordingPromise: Promise<void> | null = null;
+
 async function stopAndSaveRecording(attendance?: any[]): Promise<void> {
-  await clearRejoinWaitState(false);
-  try {
-    if (!offscreenPort) {
-      await ensureOffscreen();
-    }
-    if (offscreenPort) {
-      const r = await postToOffscreen({ type: 'OFFSCREEN_STOP', attendance });
-      bglog('OFFSCREEN_STOP response', r);
-      if (r?.savePayload) {
-        await handleOffscreenSave(r.savePayload);
+  if (stoppingRecordingPromise) {
+    return stoppingRecordingPromise;
+  }
+  stoppingRecordingPromise = (async () => {
+    await clearRejoinWaitState(false);
+    try {
+      if (!offscreenPort) {
+        await ensureOffscreen();
       }
+      if (offscreenPort) {
+        const r = await postToOffscreen({ type: 'OFFSCREEN_STOP', attendance });
+        bglog('OFFSCREEN_STOP response', r);
+        if (r?.savePayload) {
+          await handleOffscreenSave(r.savePayload);
+        }
+      }
+    } catch (e) {
+      bglog('stopAndSaveRecording error:', e);
     }
-  } catch (e) {
-    bglog('stopAndSaveRecording error:', e);
+  })();
+  try {
+    await stoppingRecordingPromise;
+  } finally {
+    stoppingRecordingPromise = null;
+    lastKnownRecording = false;
+    lastKnownPaused = false;
+    activeRecordingTabId = null;
+    activeRecordingSessionId = null;
+    activeRecordingMeetingId = null;
+    activeRecordingStartTime = 0;
+    activeRecordingRealStartTime = 0;
+    broadcastState(false, { waitingForRejoin: false });
   }
 }
 
 async function enterRejoinWaitState(reason: string, graceMs = 120000) {
-  await hydrateStateIfNeeded();
-  if (!lastKnownRecording) return;
-  if (typeof activeRecordingTabId === 'number') {
-    if (closingTabIds.has(activeRecordingTabId)) {
-      bglog(`Skipping rejoin wait state because tab ${activeRecordingTabId} is closing`);
-      return;
-    }
-    try {
-      await chrome.tabs.get(activeRecordingTabId);
-    } catch {
-      bglog(`Skipping rejoin wait state because tab ${activeRecordingTabId} no longer exists`);
-      return;
-    }
-  }
-
-  bglog(`Entering rejoin wait state (reason=${reason}, graceMs=${graceMs}ms)`);
-  isWaitingForRejoin = true;
-
-  // Auto-pause recording while refreshing / waiting to rejoin so dead lobby time isn't recorded
-  if (!lastKnownPaused && offscreenPort) {
-    autoPausedForRejoin = true;
-    try {
-      await postToOffscreen({ type: 'OFFSCREEN_PAUSE' });
-      lastKnownPaused = true;
-    } catch (e) {
-      bglog('Auto-pause for rejoin failed:', e);
-    }
-  }
-
-  // Re-verify tab did not close while awaiting OFFSCREEN_PAUSE
-  if (typeof activeRecordingTabId === 'number' && closingTabIds.has(activeRecordingTabId)) {
-    isWaitingForRejoin = false;
-    autoPausedForRejoin = false;
-    return;
-  }
-
+  if (enteringRejoinWait || isWaitingForRejoin) return;
+  enteringRejoinWait = true;
   try {
-    (chrome.storage as any)?.session?.set?.({
-      waitingForRejoin: true,
-      autoPausedForRejoin,
-    });
-  } catch {}
-
-  if (rejoinGraceTimer) {
-    clearTimeout(rejoinGraceTimer);
-  }
-  rejoinGraceTimer = setTimeout(async () => {
-    rejoinGraceTimer = null;
     await hydrateStateIfNeeded();
-    if (isWaitingForRejoin && lastKnownRecording) {
-      const settings = await getSettings();
-      if (!settings.autoStopOnExit) {
-        bglog('Rejoin grace period expired, but autoStopOnExit is disabled. Staying paused.');
+    if (!lastKnownRecording || isWaitingForRejoin) return;
+    if (typeof activeRecordingTabId === 'number') {
+      if (closingTabIds.has(activeRecordingTabId)) {
+        bglog(`Skipping rejoin wait state because tab ${activeRecordingTabId} is closing`);
         return;
       }
-      bglog('Rejoin grace period expired without rejoin. Auto-finalizing recording...');
-      await stopAndSaveRecording();
+      try {
+        await chrome.tabs.get(activeRecordingTabId);
+      } catch {
+        bglog(`Skipping rejoin wait state because tab ${activeRecordingTabId} no longer exists`);
+        return;
+      }
     }
-  }, graceMs);
 
-  broadcastState(lastKnownRecording, { paused: lastKnownPaused, waitingForRejoin: true });
+    bglog(`Entering rejoin wait state (reason=${reason}, graceMs=${graceMs}ms)`);
+    isWaitingForRejoin = true;
+    rejoinDeadline = Date.now() + graceMs;
+
+    // Auto-pause recording while refreshing / waiting to rejoin so dead lobby time isn't recorded
+    if (!lastKnownPaused && offscreenPort) {
+      autoPausedForRejoin = true;
+      try {
+        await postToOffscreen({ type: 'OFFSCREEN_PAUSE' });
+        lastKnownPaused = true;
+      } catch (e) {
+        bglog('Auto-pause for rejoin failed:', e);
+      }
+    }
+
+    // Re-verify tab did not close while awaiting OFFSCREEN_PAUSE
+    if (typeof activeRecordingTabId === 'number' && closingTabIds.has(activeRecordingTabId)) {
+      isWaitingForRejoin = false;
+      autoPausedForRejoin = false;
+      rejoinDeadline = 0;
+      return;
+    }
+
+    try {
+      (chrome.storage as any)?.session?.set?.({
+        waitingForRejoin: true,
+        autoPausedForRejoin,
+        rejoinDeadline,
+      });
+    } catch {}
+
+    if (rejoinGraceTimer) {
+      clearTimeout(rejoinGraceTimer);
+    }
+    rejoinGraceTimer = setTimeout(async () => {
+      rejoinGraceTimer = null;
+      await hydrateStateIfNeeded();
+      if (isWaitingForRejoin && lastKnownRecording) {
+        const settings = await getSettings();
+        if (!settings.autoStopOnExit) {
+          bglog('Rejoin grace period expired, but autoStopOnExit is disabled. Staying paused.');
+          return;
+        }
+        bglog('Rejoin grace period expired without rejoin. Auto-finalizing recording...');
+        await stopAndSaveRecording();
+      }
+    }, graceMs);
+
+    broadcastState(lastKnownRecording, { paused: lastKnownPaused, waitingForRejoin: true });
+  } finally {
+    enteringRejoinWait = false;
+  }
 }
 
 // Runtime message router
@@ -945,7 +1003,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg?.type === 'MIC_PERMISSION_GRANTED') {
     chrome.storage.local.set({ micPermissionGranted: true }).catch(() => {});
-    chrome.tabs.query({ url: 'https://meet.google.com/*' }, (tabs) => {
+    chrome.tabs.query({ url: SUPPORTED_MEETING_URL_PATTERNS }, (tabs) => {
       tabs.forEach((t) => {
         if (typeof t.id === 'number') {
           const tabId = t.id;
@@ -1021,6 +1079,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 async function handleStartRecording(msg: any, sender: chrome.runtime.MessageSender, sendResponse: (res: any) => void) {
+  if (isStartingRecording) {
+    sendResponse({ ok: false, error: 'Recording start already in progress' });
+    return;
+  }
+  isStartingRecording = true;
   try {
     const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
     if (typeof targetTabId !== 'number') {
@@ -1061,10 +1124,13 @@ async function handleStartRecording(msg: any, sender: chrome.runtime.MessageSend
 
       if (!streamId) {
         const isFromInPage = typeof sender.tab?.id === 'number';
-        const captureInfo = await getStreamIdForTab(targetTabId, isFromInPage);
+        const captureInfo = await getStreamIdForTab(targetTabId, isFromInPage || !!msg.preferDesktop);
         streamId = captureInfo.streamId;
         source = captureInfo.source;
       }
+
+      // Reset content script transcript/attendance buffers for both popup and Alt+R starts
+      chrome.tabs.sendMessage(targetTabId, { type: 'RESET_TRANSCRIPT' }).catch(() => {});
 
       let meetingId = 'google-meet';
       try {
@@ -1101,8 +1167,9 @@ async function handleStartRecording(msg: any, sender: chrome.runtime.MessageSend
         activeRecordingTabId = targetTabId;
         activeRecordingSessionId = r.sessionId;
         activeRecordingMeetingId = meetingId;
-        activeRecordingStartTime = Date.now();
-        activeRecordingRealStartTime = activeRecordingStartTime;
+        activeRecordingStartTime = typeof r.startedAt === 'number' && r.startedAt > 0 ? r.startedAt : Date.now();
+        activeRecordingRealStartTime =
+          typeof r.realStartTime === 'number' && r.realStartTime > 0 ? r.realStartTime : activeRecordingStartTime;
         isWaitingForRejoin = false;
         autoPausedForRejoin = false;
         
@@ -1128,7 +1195,11 @@ async function handleStartRecording(msg: any, sender: chrome.runtime.MessageSend
           }
         });
 
-        sendResponse({ ok: true });
+        sendResponse({
+          ok: true,
+          startedAt: activeRecordingStartTime,
+          realStartTime: activeRecordingRealStartTime,
+        });
       } else {
         sendResponse({ ok: false, error: r?.error || 'Failed to start in offscreen' });
       }
@@ -1139,6 +1210,8 @@ async function handleStartRecording(msg: any, sender: chrome.runtime.MessageSend
   } catch (err: any) {
     console.error('[background] Error handling START_RECORDING', err);
     sendResponse({ ok: false, error: String(err) });
+  } finally {
+    isStartingRecording = false;
   }
 }
 
@@ -1206,9 +1279,9 @@ async function checkRecordingTabMatch(tabId: number, currentUrl?: string): Promi
     }
     return { isMatch: false, isRecording: true };
   }
-  // For tab close (onRemoved) where URL cannot be queried: only match if no Google Meet tabs remain
+  // For tab close (onRemoved) where URL cannot be queried: only match if no supported meeting tabs remain
   try {
-    const meetTabs = await chrome.tabs.query({ url: 'https://meet.google.com/*' });
+    const meetTabs = await chrome.tabs.query({ url: SUPPORTED_MEETING_URL_PATTERNS });
     if (meetTabs.length === 0) {
       return { isMatch: true, isRecording: true };
     }
@@ -1240,6 +1313,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!match.isMatch || !match.isRecording) return;
 
   if (changeInfo.url) {
+    const isSupportedDomain = isSupportedMeetingUrl(changeInfo.url);
     const isMeetDomain = changeInfo.url.includes('meet.google.com');
     const newMeetingId = extractMeetingId(changeInfo.url);
     let pathname = '';
@@ -1247,19 +1321,20 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       pathname = new URL(changeInfo.url).pathname.replace(/^\/+|\/+$/g, '');
     } catch {}
 
-    // User left meet.google.com, OR returned to the Google Meet home/landing page,
-    // OR switched to a completely different meeting code
+    // User left supported meeting domain, OR returned to the Google Meet home/landing page,
+    // OR switched to a completely different Google Meet code
     const leftToHomePage = isMeetDomain && (pathname === '' || pathname === 'landing');
     const switchedDifferentMeeting =
       isMeetDomain &&
+      !isWebexUrl(changeInfo.url) &&
       !!newMeetingId &&
       !!activeRecordingMeetingId &&
       activeRecordingMeetingId !== 'google-meet' &&
       newMeetingId !== activeRecordingMeetingId;
 
-    if (!isMeetDomain || leftToHomePage || switchedDifferentMeeting) {
+    if (!isSupportedDomain || leftToHomePage || switchedDifferentMeeting) {
       const settings = await getSettings();
-      if (!settings.autoStopOnExit && isMeetDomain) {
+      if (!settings.autoStopOnExit && isSupportedDomain) {
         bglog(`Recorded tab ${tabId} navigated to ${changeInfo.url}, but autoStopOnExit is disabled.`);
         return;
       }
@@ -1284,10 +1359,5 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
-// Extension suspension cleanup
-chrome.runtime.onSuspend?.addListener(async () => {
-  try {
-    if (offscreenPort) await postToOffscreen({ type: 'OFFSCREEN_STOP' });
-  } catch {}
-  setBadge(false);
-});
+// Service worker suspension: do not stop an active recording on SW idle;
+// offscreen keepalives and chrome.storage.session preserve state across restarts.
