@@ -32,6 +32,7 @@ module.exports = {
       patterns: [
         { from: 'manifest.json',  to: 'manifest.json' },
         { from: 'popup.html',     to: 'popup.html' },
+        { from: 'popup.css',      to: 'popup.css' },
         { from: 'offscreen.html', to: 'offscreen.html', noErrorOnMissing: true },
         { from: 'micsetup.html', to: 'micsetup.html' },
         { from: 'icons', to: 'icons', noErrorOnMissing: true },
