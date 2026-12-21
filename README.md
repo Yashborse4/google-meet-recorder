@@ -50,7 +50,7 @@ A production-ready, privacy-first Google Chrome extension that records Google Me
 
 ### 🎙️ Two-Way Audio Mixing with Privacy Control
 - **Unified Audio Track:** Combines participant voices (tab audio) and your voice (microphone) into a crystal-clear single audio track via Web Audio API.
-- **Continuous Speaker Passthrough:** When Chrome captures tab audio, it auto-mutes the native tab. This extension routes meeting audio through an `AudioContext` directly to your speakers—and **preserves the passthrough after recording stops**, so meeting audio never goes silent.
+- **Clean Audio Teardown:** When Chrome captures tab audio, it auto-mutes the native tab. During recording, meeting audio is routed through an `AudioContext` directly to your speakers. When recording stops, capture tracks are cleanly released so Chrome immediately restores native tab audio.
 - **Dynamic Mic Hardware Release:** When you mute yourself inside Google Meet (via UI or <kbd>Ctrl</kbd>+<kbd>D</kbd>), the extension automatically releases the microphone hardware stream. The browser/OS microphone recording indicator turns off completely while you are muted.
 - **Sidetone Feedback Protection:** Your microphone is routed strictly to the recorder destination—never back to your own speakers—preventing echo loops and latency distractions.
 

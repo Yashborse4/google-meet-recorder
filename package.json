@@ -1,17 +1,32 @@
 {
     "name": "google-meet-caption-extension",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "scripts": {
         "build": "webpack --mode=production",
-        "watch": "webpack --watch"
+        "dev": "webpack --mode=development --devtool=inline-source-map",
+        "watch": "webpack --watch",
+        "typecheck": "tsc --noEmit",
+        "lint": "eslint src tests e2e",
+        "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\" \"e2e/**/*.ts\"",
+        "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\" \"e2e/**/*.ts\"",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "test:e2e": "playwright test",
+        "package": "node scripts/package.mjs"
     },
     "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "@playwright/test": "^1.66.1",
         "@types/chrome": "^0.0.326",
         "@types/node": "^24.0.4",
         "clean-webpack-plugin": "^4.0.0",
         "copy-webpack-plugin": "^13.0.1",
+        "eslint": "^10.17.0",
+        "prettier": "^3.10.3",
         "ts-loader": "^9.5.0",
         "typescript": "^5.8.3",
+        "typescript-eslint": "^8.76.0",
+        "vitest": "^5.1.2",
         "webpack": "^5.99.9",
         "webpack-cli": "^6.0.1"
     },
