@@ -3,10 +3,7 @@
 
 export const ATTENDANCE_ABSENCE_GAP_MS = 15000;
 
-export const SUPPORTED_MEETING_URL_PATTERNS = [
-  'https://meet.google.com/*',
-  'https://*.webex.com/*',
-];
+export const SUPPORTED_MEETING_URL_PATTERNS = ['https://meet.google.com/*', 'https://*.webex.com/*'];
 
 export function isWebexUrl(urlStr?: string): boolean {
   if (!urlStr) return false;
@@ -22,7 +19,7 @@ export function isSupportedMeetingUrl(urlStr?: string): boolean {
   if (!urlStr) return false;
   try {
     const host = new URL(urlStr).hostname.toLowerCase();
-    return host.includes('meet.google.com') || host === 'webex.com' || host.endsWith('.webex.com');
+    return host === 'meet.google.com' || host === 'webex.com' || host.endsWith('.webex.com');
   } catch {
     return false;
   }
@@ -33,7 +30,7 @@ export function extractMeetingIdFromUrl(urlStr?: string): string | null {
   try {
     const u = new URL(urlStr);
     const host = u.hostname.toLowerCase();
-    if (host.includes('meet.google.com')) {
+    if (host === 'meet.google.com') {
       const path = u.pathname.replace(/^\/+|\/+$/g, '');
       if (!path || path === 'landing' || path === 'new' || path.startsWith('_meet')) {
         return null;
@@ -50,7 +47,10 @@ export function extractMeetingIdFromUrl(urlStr?: string): string | null {
       if (mtid && mtid.trim().length >= 3) {
         return `webex-${mtid.trim().slice(0, 24)}`;
       }
-      const parts = u.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+      const parts = u.pathname
+        .replace(/^\/+|\/+$/g, '')
+        .split('/')
+        .filter(Boolean);
       const last = parts[parts.length - 1];
       if (last && last.length >= 3 && !['wbxmjs', 'join', 'meet', 'webappng'].includes(last.toLowerCase())) {
         return `webex-${last.slice(0, 32)}`;
@@ -66,7 +66,10 @@ export function extractMeetingIdFromUrl(urlStr?: string): string | null {
 export function normalizeAttendeeKey(name: string): string {
   return name
     .toLowerCase()
-    .replace(/\s*\((you|presentation|guest|external|host|meeting host|présentation|presentación|präsentation|apresentação|tu|vous|du)\)\s*/gi, '')
+    .replace(
+      /\s*\((you|presentation|guest|external|host|meeting host|présentation|presentación|präsentation|apresentação|tu|vous|du)\)\s*/gi,
+      ''
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -94,7 +97,7 @@ export interface SessionRecord {
   attendance?: AttendeeRecord[];
 }
 
-export interface ChunkRecord {
+interface ChunkRecord {
   id?: number;
   sessionId: string;
   sequence: number;
@@ -103,7 +106,7 @@ export interface ChunkRecord {
   byteSize: number;
 }
 
-export interface CaptionRecord {
+interface CaptionRecord {
   id?: number;
   sessionId: string;
   relativeTimeMs: number;
@@ -112,7 +115,7 @@ export interface CaptionRecord {
 }
 
 const DB_NAME = 'MeetRecorderDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 class RecorderDatabase {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -144,12 +147,19 @@ class RecorderDatabase {
           const captionsStore = db.createObjectStore('captions', { keyPath: 'id', autoIncrement: true });
           captionsStore.createIndex('by_session', 'sessionId', { unique: false });
         }
+
+        // File System Access API directory handles store (v3)
+        if (!db.objectStoreNames.contains('handles')) {
+          db.createObjectStore('handles', { keyPath: 'key' });
+        }
       };
 
       req.onsuccess = () => {
         const db = req.result;
         db.onversionchange = () => {
-          try { db.close(); } catch {}
+          try {
+            db.close();
+          } catch {}
           this.dbPromise = null;
         };
         db.onclose = () => {
@@ -184,9 +194,10 @@ class RecorderDatabase {
     return new Promise((resolve, reject) => {
       const tx = db.transaction('sessions', 'readwrite');
       const store = tx.objectStore('sessions');
-      const req = store.put(session);
-      req.onsuccess = () => resolve(session);
-      req.onerror = () => reject(req.error);
+      store.put(session);
+      tx.oncomplete = () => resolve(session);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   }
 
@@ -200,7 +211,11 @@ class RecorderDatabase {
     });
   }
 
-  public async updateSessionStatus(sessionId: string, status: SessionRecord['status'], endedAt: number | null = null): Promise<void> {
+  public async updateSessionStatus(
+    sessionId: string,
+    status: SessionRecord['status'],
+    endedAt: number | null = null
+  ): Promise<void> {
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction('sessions', 'readwrite');
@@ -280,8 +295,8 @@ class RecorderDatabase {
   }
 
   /**
-   * Memory-safe cursor assembly: reads chunks sequentially using an IDBCursor
-   * and yields slices in batches to prevent heap exhaustion.
+   * Assembles all recorded chunks for a session sequentially using an IDBCursor
+   * ordered by sequence index into a single Blob.
    */
   public async assembleSessionBlob(sessionId: string, mimeType = 'video/webm'): Promise<Blob> {
     const db = await this.getDB();
@@ -322,20 +337,33 @@ class RecorderDatabase {
   // --- Caption Management ---
 
   public async writeCaption(sessionId: string, relativeTimeMs: number, speaker: string, text: string): Promise<void> {
+    return this.writeCaptionsBatch([{ sessionId, relativeTimeMs, speaker, text }]);
+  }
+
+  /**
+   * Writes multiple captions in a single IndexedDB transaction to reduce write overhead during fast speech.
+   */
+  public async writeCaptionsBatch(
+    records: Array<{ sessionId: string; relativeTimeMs: number; speaker: string; text: string }>
+  ): Promise<void> {
+    if (!records.length) return;
     const db = await this.getDB();
-    const record: CaptionRecord = {
-      sessionId,
-      relativeTimeMs,
-      speaker: speaker.trim(),
-      text: text.trim(),
-    };
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction('captions', 'readwrite');
       const store = tx.objectStore('captions');
-      store.put(record);
+      for (const r of records) {
+        const record: CaptionRecord = {
+          sessionId: r.sessionId,
+          relativeTimeMs: r.relativeTimeMs,
+          speaker: r.speaker.trim(),
+          text: r.text.trim(),
+        };
+        store.put(record);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   }
 
@@ -380,8 +408,15 @@ class RecorderDatabase {
       const nextTime = i + 1 < captions.length ? captions[i + 1].relativeTimeMs : startMs + 3000;
       const endMs = Math.min(startMs + 7000, Math.max(startMs + 1500, nextTime));
 
-      const safeSpeaker = c.speaker.replace(/[<>]/g, '').replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
-      const safeText = c.text.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
+      const safeSpeaker = c.speaker
+        .replace(/[<>]/g, '')
+        .replace(/-->/g, '->')
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
+      const safeText = c.text
+        .replace(/-->/g, '->')
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
       vtt += `${i + 1}\n`;
       vtt += `${formatVttTime(startMs)} --> ${formatVttTime(endMs)}\n`;
       vtt += `<v ${safeSpeaker}>${safeText}\n\n`;
@@ -447,8 +482,14 @@ class RecorderDatabase {
       const nextTime = i + 1 < captions.length ? captions[i + 1].relativeTimeMs : startMs + 3000;
       const endMs = Math.min(startMs + 7000, Math.max(startMs + 1500, nextTime));
 
-      const safeSpeaker = c.speaker.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
-      const safeText = c.text.replace(/-->/g, '->').replace(/[\r\n]+/g, ' ').trim();
+      const safeSpeaker = c.speaker
+        .replace(/-->/g, '->')
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
+      const safeText = c.text
+        .replace(/-->/g, '->')
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
       srt += `${i + 1}\n`;
       srt += `${formatSrtTime(startMs)} --> ${formatSrtTime(endMs)}\n`;
       srt += `${safeSpeaker}: ${safeText}\n\n`;
@@ -464,15 +505,12 @@ class RecorderDatabase {
     attendance?: AttendeeRecord[],
     sessionEnd?: number
   ): Promise<string> {
-    const [captions, session] = await Promise.all([
-      this.getCaptions(sessionId),
-      this.getSession(sessionId),
-    ]);
+    const [captions, session] = await Promise.all([this.getCaptions(sessionId), this.getSession(sessionId)]);
 
     const startedAt = session?.startedAt || Date.now();
     const endedAt = sessionEnd || session?.endedAt || Date.now();
     const meetingTitle = session?.meetingId || 'Google Meet';
-    const attList = attendance && attendance.length > 0 ? attendance : (session?.attendance || []);
+    const attList = attendance && attendance.length > 0 ? attendance : session?.attendance || [];
 
     const formatShort = (ms: number): string => {
       const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -514,19 +552,12 @@ class RecorderDatabase {
   /**
    * Generates a structured JSON export with session metadata, attendees, and captions.
    */
-  public async generateJSON(
-    sessionId: string,
-    attendance?: AttendeeRecord[],
-    sessionEnd?: number
-  ): Promise<string> {
-    const [captions, session] = await Promise.all([
-      this.getCaptions(sessionId),
-      this.getSession(sessionId),
-    ]);
+  public async generateJSON(sessionId: string, attendance?: AttendeeRecord[], sessionEnd?: number): Promise<string> {
+    const [captions, session] = await Promise.all([this.getCaptions(sessionId), this.getSession(sessionId)]);
 
     const startedAt = session?.startedAt || Date.now();
     const endedAt = sessionEnd || session?.endedAt || Date.now();
-    const attList = attendance && attendance.length > 0 ? attendance : (session?.attendance || []);
+    const attList = attendance && attendance.length > 0 ? attendance : session?.attendance || [];
 
     return JSON.stringify(
       {
@@ -652,20 +683,45 @@ class RecorderDatabase {
       const spoke = att.spokeCount > 0 ? `Yes (${att.spokeCount})` : 'No';
       const status = 'Present';
 
-      const row = [
-        idx + 1,
-        att.name,
-        joinStr,
-        lastStr,
-        durationStr,
-        spoke,
-        att.spokeCount,
-        status,
-      ];
+      const row = [idx + 1, att.name, joinStr, lastStr, durationStr, spoke, att.spokeCount, status];
       csv += row.map(escapeCSV).join(',') + '\n';
     });
 
     return csv;
+  }
+
+  // --- File System Access Handles (v3) ---
+
+  public async setHandle(key: string, handle: any): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').put({ key, handle, updatedAt: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  public async getHandle(key: string): Promise<any | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get(key);
+      req.onsuccess = () => resolve(req.result?.handle ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  public async deleteHandle(key: string): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('handles', 'readwrite');
+      tx.objectStore('handles').delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
   }
 
   // --- Storage Cleanup ---

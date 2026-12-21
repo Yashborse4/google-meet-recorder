@@ -1,7 +1,7 @@
 // src/locales.ts
 // Structured multi-language selector & phrase map for Google Meet UI detection.
 
-export interface MeetLocaleStrings {
+interface MeetLocaleStrings {
   leaveCallLabels: string[];
   captionRegionLabels: string[];
   permanentExitPhrases: string[];
@@ -9,19 +9,30 @@ export interface MeetLocaleStrings {
   returnHomePhrases: string[];
 }
 
-export const MEET_LOCALE_MAP: Record<string, MeetLocaleStrings> = {
+const MEET_LOCALE_MAP: Record<string, MeetLocaleStrings> = {
   en: {
     leaveCallLabels: ['leave call'],
     captionRegionLabels: ['caption', 'transcription'],
     permanentExitPhrases: [
       'You have been removed from the meeting',
+      "You've been removed from the meeting",
       'You’ve been removed from the meeting',
       'The meeting has ended for everyone',
+      'The host has ended the meeting',
+      'The host ended this meeting',
       'Your host ended the meeting',
+      'This meeting has ended',
+      'The meeting has ended',
       'No one responded to your request to join',
       'Your request to join was denied',
     ],
-    leftMeetingPhrases: ['You left the meeting'],
+    leftMeetingPhrases: [
+      'You left the meeting',
+      "You've left the meeting",
+      'You’ve left the meeting',
+      'You have left the meeting',
+      'You left the call',
+    ],
     returnHomePhrases: ['return to home screen'],
   },
   es: {
@@ -85,18 +96,30 @@ export const MEET_LOCALE_MAP: Record<string, MeetLocaleStrings> = {
     returnHomePhrases: ['torna alla schermata iniziale'],
   },
   nl: {
-    leaveCallLabels: [],
-    captionRegionLabels: [],
-    permanentExitPhrases: [],
+    leaveCallLabels: ['gesprek verlaten'],
+    captionRegionLabels: ['ondertiteling', 'bijschriften'],
+    permanentExitPhrases: [
+      'De vergadering is voor iedereen beëindigd',
+      'De organisator heeft de vergadering beëindigd',
+      'Je bent uit de vergadering verwijderd',
+      'Niemand heeft gereageerd op je verzoek om deel te nemen',
+    ],
     leftMeetingPhrases: ['Je hebt de vergadering verlaten'],
     returnHomePhrases: ['terug naar startscherm'],
   },
   zh_ja: {
-    leaveCallLabels: [],
+    leaveCallLabels: ['退出通话', '离开通话', '通話から退出'],
     captionRegionLabels: ['字幕'],
-    permanentExitPhrases: [],
-    leftMeetingPhrases: [],
-    returnHomePhrases: [],
+    permanentExitPhrases: [
+      '会议已对所有人结束',
+      '主持人已结束会议',
+      '您已被移出会议',
+      '全員に対して会議が終了しました',
+      '主催者が会議を終了しました',
+      '会議から削除されました',
+    ],
+    leftMeetingPhrases: ['您已离开会议', '会議から退出しました'],
+    returnHomePhrases: ['返回主屏幕', 'ホーム画面に戻る'],
   },
 };
 
@@ -107,3 +130,8 @@ export const ALL_CAPTION_REGION_LABELS = allLocales.flatMap((l) => l.captionRegi
 export const ALL_PERMANENT_EXIT_PHRASES = allLocales.flatMap((l) => l.permanentExitPhrases);
 export const ALL_LEFT_MEETING_PHRASES = allLocales.flatMap((l) => l.leftMeetingPhrases);
 export const ALL_RETURN_HOME_PHRASES = allLocales.flatMap((l) => l.returnHomePhrases);
+
+// Pre-lowercased once at module load to avoid repeated allocations during polling/mutation checks
+export const ALL_PERMANENT_EXIT_PHRASES_LOWER = ALL_PERMANENT_EXIT_PHRASES.map((p) => p.toLowerCase());
+export const ALL_LEFT_MEETING_PHRASES_LOWER = ALL_LEFT_MEETING_PHRASES.map((p) => p.toLowerCase());
+export const ALL_RETURN_HOME_PHRASES_LOWER = ALL_RETURN_HOME_PHRASES.map((p) => p.toLowerCase());

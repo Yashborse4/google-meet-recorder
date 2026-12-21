@@ -5,8 +5,10 @@
         "module": "esnext",
         "moduleResolution": "node",
         "strict": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
         "esModuleInterop": true,
-        "outDir": "dist",
+        "outDir": "dist"
 
     },
     "include": ["src"]

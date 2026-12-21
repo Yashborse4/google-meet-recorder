@@ -11,10 +11,55 @@ export interface ExtensionSettings {
   saveAttendance: boolean;
   downloadSubfolder: string;
   webhookUrl: string;
+  webhookAuthHeader: string;
+  webhookSecret: string;
+  webhookIncludeFullTranscript: boolean;
   videoQuality: '1080p' | '720p' | 'max';
   autoMixMic: boolean;
   noiseSuppression: boolean;
   autoStopOnExit: boolean;
+}
+
+export interface WebhookValidationResult {
+  ok: boolean;
+  normalized?: string;
+  originPattern?: string;
+  error?: string;
+}
+
+/**
+ * Strictly validates an optional webhook URL.
+ * Allows https:// URLs or http://localhost / http://127.0.0.1 for local testing.
+ * Rejects embedded credentials and malformed URLs.
+ */
+export function validateWebhookUrl(raw: string): WebhookValidationResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, normalized: '' };
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid webhook URL format.' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Webhook URL must not contain embedded credentials.' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isHttps = parsed.protocol === 'https:';
+  const isLocalHttp = parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
+
+  if (!isHttps && !isLocalHttp) {
+    return { ok: false, error: 'Webhook URL must use https:// (or http://localhost / 127.0.0.1).' };
+  }
+
+  return {
+    ok: true,
+    normalized: parsed.toString(),
+    originPattern: `${parsed.origin}/*`,
+  };
 }
 
 export function formatDownloadFilename(filename: string, subfolder?: string): string {
@@ -22,13 +67,18 @@ export function formatDownloadFilename(filename: string, subfolder?: string): st
   if (!subfolder) return cleanFile;
   const cleanFolder = subfolder
     .split(/[/\\]+/)
-    .map((seg) => seg.replace(/[/\\?%*:|"<>]/g, '-').replace(/^\.+|\.+$/g, '').trim())
+    .map((seg) =>
+      seg
+        .replace(/[/\\?%*:|"<>]/g, '-')
+        .replace(/^\.+|\.+$/g, '')
+        .trim()
+    )
     .filter((s) => s && s !== '.' && s !== '..')
     .join('/');
   return cleanFolder ? `${cleanFolder}/${cleanFile}` : cleanFile;
 }
 
-export const DEFAULT_SETTINGS: ExtensionSettings = {
+const DEFAULT_SETTINGS: ExtensionSettings = {
   saveVideo: true,
   saveTxtTranscript: true,
   saveVttSubtitles: true,
@@ -38,6 +88,9 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   saveAttendance: false, // Off by default to avoid unexpected extra file downloads
   downloadSubfolder: '',
   webhookUrl: '',
+  webhookAuthHeader: '',
+  webhookSecret: '',
+  webhookIncludeFullTranscript: false,
   videoQuality: '1080p',
   autoMixMic: true,
   noiseSuppression: true,
@@ -113,14 +166,31 @@ export async function saveSettings(settings: ExtensionSettings): Promise<void> {
   writeLocalStorageCache(settings);
   return new Promise((resolve) => {
     try {
-      chrome.storage?.sync?.set({ [STORAGE_KEY]: settings }, () => {
+      const writeLocal = () => {
         chrome.storage?.local?.set({ [STORAGE_KEY]: settings }, () => {
           resolve();
         });
-      });
+      };
+      if (chrome.storage?.sync?.set) {
+        chrome.storage.sync.set({ [STORAGE_KEY]: settings }, () => {
+          if (chrome.runtime.lastError) {
+            console.warn(
+              '[settings] chrome.storage.sync.set failed, falling back to local:',
+              chrome.runtime.lastError.message
+            );
+            // Remove any stale synced value so getSettings() prefers the newer local copy
+            chrome.storage.sync?.remove?.(STORAGE_KEY, () => {
+              writeLocal();
+            });
+            return;
+          }
+          writeLocal();
+        });
+      } else {
+        writeLocal();
+      }
     } catch {
       resolve();
     }
   });
 }
-
