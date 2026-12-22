@@ -7,10 +7,25 @@ import { SUPPORTED_MEETING_URL_PATTERNS, extractMeetingIdFromUrl, isSupportedMee
 import { WEBHOOK_RETRY_ALARM_NAME, processWebhookRetryQueue } from './webhook';
 import { sendTabMessageWithTimeout } from './messaging';
 import { REJOIN_ALARM_NAME, bgState, bglog, broadcastState, resetRecordingFields, wait } from './background/state';
-import { ensureOffscreen, hydrateStateIfNeeded, postToOffscreen } from './background/offscreenClient';
-import { handleOffscreenSave } from './background/saveHandler';
+import {
+  ensureOffscreen,
+  hasOffscreenContext,
+  hydrateStateIfNeeded,
+  postToOffscreen,
+} from './background/offscreenClient';
+import { handleDownloadChanged, handleOffscreenSave, reconcilePendingDownloads } from './background/saveHandler';
 import { clearRejoinWaitState, enterRejoinWaitState, stopAndSaveRecording } from './background/rejoinManager';
 import { checkRecordingTabMatch, registerTabWatchers } from './background/tabWatcher';
+
+// Top-level persistent download state listener (survives MV3 service worker suspension)
+chrome.downloads?.onChanged?.addListener((delta) => {
+  void handleDownloadChanged(delta);
+});
+
+// Reconcile any pending downloads from before browser restart / SW crash
+chrome.runtime?.onStartup?.addListener(() => {
+  void reconcilePendingDownloads();
+});
 
 // Service Worker Port Keep-Alive
 chrome.runtime.onConnect.addListener((port) => {
@@ -96,7 +111,7 @@ chrome.runtime.onConnect.addListener((port) => {
       void handleOffscreenSave(msg);
     }
 
-    if (msg?.type === 'LOW_DISK_WARNING') {
+    if (msg?.type === 'LOW_DISK_WARNING' || msg?.type === 'RECORDING_ERROR' || msg?.type === 'RECORDING_WARNING') {
       const targetTab = typeof msg.tabId === 'number' ? msg.tabId : bgState.activeRecordingTabId;
       if (typeof targetTab === 'number') {
         chrome.tabs.sendMessage(targetTab, msg).catch(() => {});
@@ -110,6 +125,40 @@ chrome.runtime.onConnect.addListener((port) => {
     if (bgState.offscreenPort === port) {
       bgState.offscreenPort = null;
       bgState.offscreenReady = false;
+    }
+    if (bgState.lastKnownRecording && !bgState.stoppingRecordingPromise) {
+      const crashedSessionId = bgState.activeRecordingSessionId;
+      const crashedTabId = bgState.activeRecordingTabId;
+      setTimeout(() => {
+        void (async () => {
+          if (!bgState.lastKnownRecording || bgState.stoppingRecordingPromise) return;
+          const stillAlive = await hasOffscreenContext();
+          if (!stillAlive) {
+            bglog('Offscreen context disappeared unexpectedly while recording!');
+            try {
+              chrome.action.setBadgeText({ text: '!' });
+              chrome.action.setBadgeBackgroundColor({ color: '#EA4335' });
+            } catch {}
+            const notice = {
+              sessionId: crashedSessionId,
+              tabId: crashedTabId,
+              timestamp: Date.now(),
+              message: 'Recorder stopped unexpectedly. Your captured chunks are safe in recovery.',
+            };
+            chrome.storage.local.set({ offscreen_crash_notice: notice }).catch(() => {});
+            const errMsg = {
+              type: 'RECORDING_ERROR',
+              code: 'OFFSCREEN_DISCONNECTED',
+              sessionId: crashedSessionId,
+              error: notice.message,
+            };
+            chrome.runtime.sendMessage(errMsg).catch(() => {});
+            if (typeof crashedTabId === 'number') {
+              chrome.tabs.sendMessage(crashedTabId, errMsg).catch(() => {});
+            }
+          }
+        })();
+      }, 500);
     }
   });
 });
@@ -437,10 +486,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         } catch {
           const match = await checkRecordingTabMatch(unloadingTabId);
           if (match.isMatch && match.isRecording) {
-            const settings = await getSettings();
-            if (settings.autoStopOnExit) {
-              await stopAndSaveRecording(msg.attendance);
-            }
+            // Tab no longer exists: always stop and save regardless of autoStopOnExit
+            // (consistent with tabWatcher.ts).
+            await stopAndSaveRecording(msg.attendance);
           }
         }
       }

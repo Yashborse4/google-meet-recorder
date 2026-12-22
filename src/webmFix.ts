@@ -327,260 +327,265 @@ async function scanClusters(blob: Blob, scanStart: number, segmentOffset: number
 export async function fixWebmDuration(blob: Blob, durationMs: number): Promise<Blob> {
   if (durationMs <= 0) return blob;
 
-  // Read the first 256 KB which contains the EBML header, Segment Info, and Tracks blocks
-  const sliceSize = Math.min(blob.size, 262144);
-  const headBuffer = new Uint8Array(await blob.slice(0, sliceSize).arrayBuffer());
-  const view = new DataView(headBuffer.buffer);
+  try {
+    // Read the first 256 KB which contains the EBML header, Segment Info, and Tracks blocks
+    const sliceSize = Math.min(blob.size, 262144);
+    const headBuffer = new Uint8Array(await blob.slice(0, sliceSize).arrayBuffer());
+    const view = new DataView(headBuffer.buffer);
 
-  let offset = 0;
-  let segmentOffset = -1;
-  let segmentSizeVint: Vint | null = null;
-  let segmentSizePos = -1;
+    let offset = 0;
+    let segmentOffset = -1;
+    let segmentSizeVint: Vint | null = null;
+    let segmentSizePos = -1;
 
-  let infoOffset = -1;
-  let infoSizeVint: Vint | null = null;
-  let infoSizePos = -1;
-  let infoDataStart = -1;
-  let infoDataEnd = -1;
+    let infoOffset = -1;
+    let infoSizeVint: Vint | null = null;
+    let infoSizePos = -1;
+    let infoDataStart = -1;
+    let infoDataEnd = -1;
 
-  let tracksOffset = -1;
-  let tracksDataStart = -1;
-  let tracksDataEnd = -1;
+    let tracksOffset = -1;
+    let tracksDataStart = -1;
+    let tracksDataEnd = -1;
 
-  let existingSeekHeadOffset = -1;
-  let existingCuesOffset = -1;
-  let firstClusterOffset = -1;
+    let existingSeekHeadOffset = -1;
+    let existingCuesOffset = -1;
+    let firstClusterOffset = -1;
 
-  let timecodeScale = 1000000; // default 1,000,000 ns = 1 ms
-  let durationOffset = -1;
-  let durationDataSize = -1;
+    let timecodeScale = 1000000; // default 1,000,000 ns = 1 ms
+    let durationOffset = -1;
+    let durationDataSize = -1;
 
-  // Scan top-level elements: EBML and Segment
-  while (offset < headBuffer.length) {
-    const elId = readElementId(headBuffer, offset);
-    if (!elId) break;
-    offset += elId.length;
+    // Scan top-level elements: EBML and Segment
+    while (offset < headBuffer.length) {
+      const elId = readElementId(headBuffer, offset);
+      if (!elId) break;
+      offset += elId.length;
 
-    const elSize = readVint(headBuffer, offset);
-    if (!elSize) break;
-    const sizeOffset = offset;
-    offset += elSize.length;
+      const elSize = readVint(headBuffer, offset);
+      if (!elSize) break;
+      const sizeOffset = offset;
+      offset += elSize.length;
 
-    if (elId.id === ID_SEGMENT) {
-      segmentOffset = offset;
-      segmentSizeVint = elSize;
-      segmentSizePos = sizeOffset;
-      break;
-    } else {
-      offset += elSize.value;
-    }
-  }
-
-  if (segmentOffset === -1 || !segmentSizeVint || segmentSizePos === -1) {
-    console.warn('[webmFix] Segment element not found; returning original blob.');
-    return blob;
-  }
-
-  // Inside Segment: locate Info, Tracks, SeekHead, Cues, and first Cluster
-  offset = segmentOffset;
-  while (offset < headBuffer.length) {
-    const elStart = offset;
-    const elId = readElementId(headBuffer, offset);
-    if (!elId) break;
-    offset += elId.length;
-
-    const elSize = readVint(headBuffer, offset);
-    if (!elSize) break;
-    const sizeOffset = offset;
-    offset += elSize.length;
-
-    if (elId.id === ID_INFO) {
-      infoOffset = elStart;
-      infoSizeVint = elSize;
-      infoSizePos = sizeOffset;
-      infoDataStart = offset;
-      infoDataEnd = offset + elSize.value;
-    } else if (elId.id === ID_TRACKS) {
-      tracksOffset = elStart;
-      tracksDataStart = offset;
-      tracksDataEnd = offset + elSize.value;
-    } else if (elId.id === ID_SEEKHEAD) {
-      existingSeekHeadOffset = elStart;
-    } else if (elId.id === ID_CUES) {
-      existingCuesOffset = elStart;
-    } else if (elId.id === ID_CLUSTER) {
-      firstClusterOffset = elStart;
-      break;
-    }
-
-    if (isUnknownVint(elSize)) {
-      break;
-    }
-    offset += elSize.value;
-  }
-
-  if (infoOffset === -1 || !infoSizeVint || infoSizePos === -1 || infoDataEnd > headBuffer.length) {
-    console.warn('[webmFix] Info element not found or incomplete; returning original blob.');
-    return blob;
-  }
-
-  // Inside Info: inspect TimecodeScale and Duration
-  offset = infoDataStart;
-  while (offset < infoDataEnd) {
-    const elId = readElementId(headBuffer, offset);
-    if (!elId) break;
-    offset += elId.length;
-
-    const elSize = readVint(headBuffer, offset);
-    if (!elSize) break;
-    offset += elSize.length;
-
-    if (elId.id === ID_TIMECODESCALE) {
-      let tc = 0;
-      for (let i = 0; i < elSize.value; i++) {
-        tc = tc * 256 + headBuffer[offset + i];
-      }
-      if (tc > 0) timecodeScale = tc;
-      offset += elSize.value;
-    } else if (elId.id === ID_DURATION) {
-      durationOffset = offset;
-      durationDataSize = elSize.value;
-      offset += elSize.value;
-    } else {
-      offset += elSize.value;
-    }
-  }
-
-  // Calculate duration in timecode ticks
-  const durationTicks = (durationMs * 1000000) / timecodeScale;
-
-  // Step 1: Patch or inject Duration inside headBuffer
-  let patchedHeadParts: Uint8Array[];
-  let infoDelta = 0;
-
-  if (durationOffset !== -1) {
-    if (durationDataSize === 4) {
-      view.setFloat32(durationOffset, durationTicks, false); // big-endian
-    } else if (durationDataSize === 8) {
-      view.setFloat64(durationOffset, durationTicks, false);
-    }
-    patchedHeadParts = [headBuffer];
-  } else {
-    const durationElement = new Uint8Array(11);
-    durationElement[0] = 0x44;
-    durationElement[1] = 0x89;
-    durationElement[2] = 0x88;
-    const dv = new DataView(durationElement.buffer);
-    dv.setFloat64(3, durationTicks, false);
-
-    const newInfoSize = infoSizeVint.value + 11;
-    const newInfoVint = writeVint(newInfoSize, infoSizeVint.length);
-    infoDelta = 11 + (newInfoVint.length - infoSizeVint.length);
-
-    if (newInfoVint.length === infoSizeVint.length) {
-      headBuffer.set(newInfoVint, infoSizePos);
-      patchedHeadParts = [headBuffer.subarray(0, infoDataEnd), durationElement, headBuffer.subarray(infoDataEnd)];
-    } else {
-      patchedHeadParts = [
-        headBuffer.subarray(0, infoSizePos),
-        newInfoVint,
-        headBuffer.subarray(infoSizePos + infoSizeVint.length, infoDataEnd),
-        durationElement,
-        headBuffer.subarray(infoDataEnd),
-      ];
-    }
-  }
-
-  // Step 2: Scan Clusters (if any) and build Cues + SeekHead
-  const tailBlob = blob.slice(sliceSize);
-  let seekHeadBytes: Uint8Array | null = null;
-  let cuesBytes: Uint8Array | null = null;
-
-  if (firstClusterOffset !== -1 && existingCuesOffset === -1) {
-    const videoTrackNum =
-      tracksDataStart !== -1 && tracksDataEnd <= headBuffer.length
-        ? parseVideoTrackNumber(headBuffer, tracksDataStart, tracksDataEnd)
-        : 1;
-
-    const rawCues = await scanClusters(blob, firstClusterOffset, segmentOffset);
-    if (rawCues.length > 0) {
-      const shouldInsertSeekHead = existingSeekHeadOffset === -1;
-
-      // Iteratively stabilize SeekHead size (its own length shifts relative positions of Info/Tracks/Clusters/Cues)
-      let seekHeadLen = 0;
-      const baseSegmentDataSize = blob.size - segmentOffset + infoDelta;
-
-      const buildWithSeekHeadLen = (shLen: number) => {
-        const shiftFromInfo = (pos: number) => (pos > infoOffset ? pos + infoDelta : pos);
-        const adjustedCues: ClusterCue[] = rawCues.map((c) => ({
-          timecode: c.timecode,
-          segmentRelPos: shLen + c.segmentRelPos + infoDelta,
-        }));
-        const cues = buildCuesElement(adjustedCues, videoTrackNum);
-
-        if (!shouldInsertSeekHead) {
-          return { seekHead: null as Uint8Array | null, cues };
-        }
-
-        const infoRelPos = shLen + (infoOffset - segmentOffset);
-        const entries: Array<{ id: number; pos: number }> = [{ id: ID_INFO, pos: infoRelPos }];
-        if (tracksOffset !== -1) {
-          entries.push({ id: ID_TRACKS, pos: shLen + shiftFromInfo(tracksOffset - segmentOffset) });
-        }
-        const cuesRelPos = shLen + baseSegmentDataSize;
-        entries.push({ id: ID_CUES, pos: cuesRelPos });
-
-        return { seekHead: buildSeekHeadElement(entries), cues };
-      };
-
-      if (shouldInsertSeekHead) {
-        for (let iter = 0; iter < 5; iter++) {
-          const built = buildWithSeekHeadLen(seekHeadLen);
-          const nextLen = built.seekHead ? built.seekHead.length : 0;
-          seekHeadBytes = built.seekHead;
-          cuesBytes = built.cues;
-          if (nextLen === seekHeadLen) break;
-          seekHeadLen = nextLen;
-        }
+      if (elId.id === ID_SEGMENT) {
+        segmentOffset = offset;
+        segmentSizeVint = elSize;
+        segmentSizePos = sizeOffset;
+        break;
       } else {
-        const built = buildWithSeekHeadLen(0);
-        cuesBytes = built.cues;
+        offset += elSize.value;
       }
     }
-  }
 
-  // Step 3: Update Segment size header if not unknown size
-  const totalDelta = infoDelta + (seekHeadBytes ? seekHeadBytes.length : 0) + (cuesBytes ? cuesBytes.length : 0);
-
-  let updatedHeadBuffer = concatBytes(patchedHeadParts);
-  if (totalDelta > 0 && segmentSizeVint.value > 0 && segmentSizeVint.length <= 8 && !isUnknownVint(segmentSizeVint)) {
-    const newSegSize = segmentSizeVint.value + totalDelta;
-    const newSegVint = writeVint(newSegSize, segmentSizeVint.length);
-    if (newSegVint.length === segmentSizeVint.length) {
-      updatedHeadBuffer.set(newSegVint, segmentSizePos);
-    } else {
-      updatedHeadBuffer = concatBytes([
-        updatedHeadBuffer.subarray(0, segmentSizePos),
-        newSegVint,
-        updatedHeadBuffer.subarray(segmentSizePos + segmentSizeVint.length),
-      ]);
-      // Shift segmentOffset accordingly
-      segmentOffset += newSegVint.length - segmentSizeVint.length;
+    if (segmentOffset === -1 || !segmentSizeVint || segmentSizePos === -1) {
+      console.warn('[webmFix] Segment element not found; returning original blob.');
+      return blob;
     }
-  }
 
-  const finalParts: BlobPart[] = [];
-  if (seekHeadBytes) {
-    finalParts.push(updatedHeadBuffer.subarray(0, segmentOffset) as BlobPart);
-    finalParts.push(seekHeadBytes as BlobPart);
-    finalParts.push(updatedHeadBuffer.subarray(segmentOffset) as BlobPart);
-  } else {
-    finalParts.push(updatedHeadBuffer as BlobPart);
-  }
-  finalParts.push(tailBlob);
-  if (cuesBytes) {
-    finalParts.push(cuesBytes as BlobPart);
-  }
+    // Inside Segment: locate Info, Tracks, SeekHead, Cues, and first Cluster
+    offset = segmentOffset;
+    while (offset < headBuffer.length) {
+      const elStart = offset;
+      const elId = readElementId(headBuffer, offset);
+      if (!elId) break;
+      offset += elId.length;
 
-  return new Blob(finalParts, { type: blob.type });
+      const elSize = readVint(headBuffer, offset);
+      if (!elSize) break;
+      const sizeOffset = offset;
+      offset += elSize.length;
+
+      if (elId.id === ID_INFO) {
+        infoOffset = elStart;
+        infoSizeVint = elSize;
+        infoSizePos = sizeOffset;
+        infoDataStart = offset;
+        infoDataEnd = offset + elSize.value;
+      } else if (elId.id === ID_TRACKS) {
+        tracksOffset = elStart;
+        tracksDataStart = offset;
+        tracksDataEnd = offset + elSize.value;
+      } else if (elId.id === ID_SEEKHEAD) {
+        existingSeekHeadOffset = elStart;
+      } else if (elId.id === ID_CUES) {
+        existingCuesOffset = elStart;
+      } else if (elId.id === ID_CLUSTER) {
+        firstClusterOffset = elStart;
+        break;
+      }
+
+      if (isUnknownVint(elSize)) {
+        break;
+      }
+      offset += elSize.value;
+    }
+
+    if (infoOffset === -1 || !infoSizeVint || infoSizePos === -1 || infoDataEnd > headBuffer.length) {
+      console.warn('[webmFix] Info element not found or incomplete; returning original blob.');
+      return blob;
+    }
+
+    // Inside Info: inspect TimecodeScale and Duration
+    offset = infoDataStart;
+    while (offset < infoDataEnd) {
+      const elId = readElementId(headBuffer, offset);
+      if (!elId) break;
+      offset += elId.length;
+
+      const elSize = readVint(headBuffer, offset);
+      if (!elSize) break;
+      offset += elSize.length;
+
+      if (elId.id === ID_TIMECODESCALE) {
+        let tc = 0;
+        for (let i = 0; i < elSize.value; i++) {
+          tc = tc * 256 + headBuffer[offset + i];
+        }
+        if (tc > 0) timecodeScale = tc;
+        offset += elSize.value;
+      } else if (elId.id === ID_DURATION) {
+        durationOffset = offset;
+        durationDataSize = elSize.value;
+        offset += elSize.value;
+      } else {
+        offset += elSize.value;
+      }
+    }
+
+    // Calculate duration in timecode ticks
+    const durationTicks = (durationMs * 1000000) / timecodeScale;
+
+    // Step 1: Patch or inject Duration inside headBuffer
+    let patchedHeadParts: Uint8Array[];
+    let infoDelta = 0;
+
+    if (durationOffset !== -1) {
+      if (durationDataSize === 4) {
+        view.setFloat32(durationOffset, durationTicks, false); // big-endian
+      } else if (durationDataSize === 8) {
+        view.setFloat64(durationOffset, durationTicks, false);
+      }
+      patchedHeadParts = [headBuffer];
+    } else {
+      const durationElement = new Uint8Array(11);
+      durationElement[0] = 0x44;
+      durationElement[1] = 0x89;
+      durationElement[2] = 0x88;
+      const dv = new DataView(durationElement.buffer);
+      dv.setFloat64(3, durationTicks, false);
+
+      const newInfoSize = infoSizeVint.value + 11;
+      const newInfoVint = writeVint(newInfoSize, infoSizeVint.length);
+      infoDelta = 11 + (newInfoVint.length - infoSizeVint.length);
+
+      if (newInfoVint.length === infoSizeVint.length) {
+        headBuffer.set(newInfoVint, infoSizePos);
+        patchedHeadParts = [headBuffer.subarray(0, infoDataEnd), durationElement, headBuffer.subarray(infoDataEnd)];
+      } else {
+        patchedHeadParts = [
+          headBuffer.subarray(0, infoSizePos),
+          newInfoVint,
+          headBuffer.subarray(infoSizePos + infoSizeVint.length, infoDataEnd),
+          durationElement,
+          headBuffer.subarray(infoDataEnd),
+        ];
+      }
+    }
+
+    // Step 2: Scan Clusters (if any) and build Cues + SeekHead
+    const tailBlob = blob.slice(sliceSize);
+    let seekHeadBytes: Uint8Array | null = null;
+    let cuesBytes: Uint8Array | null = null;
+
+    if (firstClusterOffset !== -1 && existingCuesOffset === -1) {
+      const videoTrackNum =
+        tracksDataStart !== -1 && tracksDataEnd <= headBuffer.length
+          ? parseVideoTrackNumber(headBuffer, tracksDataStart, tracksDataEnd)
+          : 1;
+
+      const rawCues = await scanClusters(blob, firstClusterOffset, segmentOffset);
+      if (rawCues.length > 0) {
+        const shouldInsertSeekHead = existingSeekHeadOffset === -1;
+
+        // Iteratively stabilize SeekHead size (its own length shifts relative positions of Info/Tracks/Clusters/Cues)
+        let seekHeadLen = 0;
+        const baseSegmentDataSize = blob.size - segmentOffset + infoDelta;
+
+        const buildWithSeekHeadLen = (shLen: number) => {
+          const shiftFromInfo = (pos: number) => (pos > infoOffset ? pos + infoDelta : pos);
+          const adjustedCues: ClusterCue[] = rawCues.map((c) => ({
+            timecode: c.timecode,
+            segmentRelPos: shLen + c.segmentRelPos + infoDelta,
+          }));
+          const cues = buildCuesElement(adjustedCues, videoTrackNum);
+
+          if (!shouldInsertSeekHead) {
+            return { seekHead: null as Uint8Array | null, cues };
+          }
+
+          const infoRelPos = shLen + (infoOffset - segmentOffset);
+          const entries: Array<{ id: number; pos: number }> = [{ id: ID_INFO, pos: infoRelPos }];
+          if (tracksOffset !== -1) {
+            entries.push({ id: ID_TRACKS, pos: shLen + shiftFromInfo(tracksOffset - segmentOffset) });
+          }
+          const cuesRelPos = shLen + baseSegmentDataSize;
+          entries.push({ id: ID_CUES, pos: cuesRelPos });
+
+          return { seekHead: buildSeekHeadElement(entries), cues };
+        };
+
+        if (shouldInsertSeekHead) {
+          for (let iter = 0; iter < 5; iter++) {
+            const built = buildWithSeekHeadLen(seekHeadLen);
+            const nextLen = built.seekHead ? built.seekHead.length : 0;
+            seekHeadBytes = built.seekHead;
+            cuesBytes = built.cues;
+            if (nextLen === seekHeadLen) break;
+            seekHeadLen = nextLen;
+          }
+        } else {
+          const built = buildWithSeekHeadLen(0);
+          cuesBytes = built.cues;
+        }
+      }
+    }
+
+    // Step 3: Update Segment size header if not unknown size
+    const totalDelta = infoDelta + (seekHeadBytes ? seekHeadBytes.length : 0) + (cuesBytes ? cuesBytes.length : 0);
+
+    let updatedHeadBuffer = concatBytes(patchedHeadParts);
+    if (totalDelta > 0 && segmentSizeVint.value > 0 && segmentSizeVint.length <= 8 && !isUnknownVint(segmentSizeVint)) {
+      const newSegSize = segmentSizeVint.value + totalDelta;
+      const newSegVint = writeVint(newSegSize, segmentSizeVint.length);
+      if (newSegVint.length === segmentSizeVint.length) {
+        updatedHeadBuffer.set(newSegVint, segmentSizePos);
+      } else {
+        updatedHeadBuffer = concatBytes([
+          updatedHeadBuffer.subarray(0, segmentSizePos),
+          newSegVint,
+          updatedHeadBuffer.subarray(segmentSizePos + segmentSizeVint.length),
+        ]);
+        // Shift segmentOffset accordingly
+        segmentOffset += newSegVint.length - segmentSizeVint.length;
+      }
+    }
+
+    const finalParts: BlobPart[] = [];
+    if (seekHeadBytes) {
+      finalParts.push(updatedHeadBuffer.subarray(0, segmentOffset) as BlobPart);
+      finalParts.push(seekHeadBytes as BlobPart);
+      finalParts.push(updatedHeadBuffer.subarray(segmentOffset) as BlobPart);
+    } else {
+      finalParts.push(updatedHeadBuffer as BlobPart);
+    }
+    finalParts.push(tailBlob);
+    if (cuesBytes) {
+      finalParts.push(cuesBytes as BlobPart);
+    }
+
+    return new Blob(finalParts, { type: blob.type });
+  } catch (err) {
+    console.warn('[webmFix] Failed to parse or patch WebM; returning original blob:', err);
+    return blob;
+  }
 }

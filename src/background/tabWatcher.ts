@@ -5,7 +5,7 @@ import { SUPPORTED_MEETING_URL_PATTERNS, extractMeetingIdFromUrl, isSupportedMee
 import { getSettings } from '../settings';
 import { bgState, bglog } from './state';
 import { hasOffscreenContext, hydrateStateIfNeeded } from './offscreenClient';
-import { clearRejoinWaitState, enterRejoinWaitState, stopAndSaveRecording } from './rejoinManager';
+import { enterRejoinWaitState, stopAndSaveRecording } from './rejoinManager';
 
 export async function checkRecordingTabMatch(
   tabId: number,
@@ -50,12 +50,8 @@ export function registerTabWatchers(): void {
 
     const match = await checkRecordingTabMatch(tabId);
     if (match.isMatch && match.isRecording) {
-      const settings = await getSettings();
-      if (!settings.autoStopOnExit) {
-        await clearRejoinWaitState(false);
-        bglog(`Recorded tab ${tabId} was closed, but autoStopOnExit is disabled in settings.`);
-        return;
-      }
+      // Closing the recorded tab ends the captured media track permanently, so always
+      // stop and save automatically regardless of the autoStopOnExit navigation setting.
       bglog(`Recorded tab ${tabId} was closed. Auto-stopping and saving recording...`);
       await stopAndSaveRecording();
     }

@@ -27,16 +27,11 @@
     "storage",
     "desktopCapture",
     "power",
-    "alarms"
+    "alarms",
+    "unlimitedStorage"
   ],
-  "host_permissions": [
-    "https://meet.google.com/*",
-    "https://*.webex.com/*"
-  ],
-  "optional_host_permissions": [
-    "https://*/*",
-    "http://localhost/*"
-  ],
+  "host_permissions": ["https://meet.google.com/*", "https://*.webex.com/*"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"
@@ -50,13 +45,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": [
-        "icons/icon16.png",
-        "icons/icon32.png",
-        "icons/icon48.png",
-        "icons/icon128.png",
-        "icons/icon.svg"
-      ],
+      "resources": ["icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png", "icons/icon.svg"],
       "matches": ["https://meet.google.com/*", "https://*.webex.com/*"]
     }
   ],

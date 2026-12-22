@@ -153,7 +153,7 @@ async function patchStreamedWebmDurationInPlace(fileHandle: FileSystemFileHandle
 export async function closeDiskStream(stream: ActiveDiskStream, durationMs = 0): Promise<boolean> {
   try {
     await stream.writeChain;
-    if (stream.failed) {
+    if (stream.failed || stream.bytesWritten === 0) {
       await stream.writable.abort().catch(() => {});
       return false;
     }

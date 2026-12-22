@@ -90,7 +90,7 @@ export interface SessionRecord {
   meetingId: string;
   startedAt: number;
   endedAt: number | null;
-  status: 'RECORDING' | 'FINALIZING' | 'COMPLETED' | 'PURGED';
+  status: 'RECORDING' | 'FINALIZING' | 'DOWNLOAD_FAILED' | 'COMPLETED' | 'PURGED';
   mimeType: string;
   chunkCount: number;
   totalBytes: number;
@@ -167,6 +167,11 @@ class RecorderDatabase {
         };
         resolve(db);
       };
+      req.onblocked = () => {
+        console.warn(
+          '[MeetRecorderDB] Database upgrade blocked by another open extension page/tab. Close other extension views to continue.'
+        );
+      };
       req.onerror = () => {
         this.dbPromise = null;
         reject(req.error);
@@ -192,7 +197,7 @@ class RecorderDatabase {
     };
 
     return new Promise((resolve, reject) => {
-      const tx = db.transaction('sessions', 'readwrite');
+      const tx = db.transaction('sessions', 'readwrite', { durability: 'strict' });
       const store = tx.objectStore('sessions');
       store.put(session);
       tx.oncomplete = () => resolve(session);
@@ -218,7 +223,7 @@ class RecorderDatabase {
   ): Promise<void> {
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction('sessions', 'readwrite');
+      const tx = db.transaction('sessions', 'readwrite', { durability: 'strict' });
       const store = tx.objectStore('sessions');
       const req = store.get(sessionId);
 
@@ -243,7 +248,30 @@ class RecorderDatabase {
       const req = store.getAll();
       req.onsuccess = () => {
         const all: SessionRecord[] = req.result || [];
-        resolve(all.filter((s) => s.status === 'RECORDING' || s.status === 'FINALIZING'));
+        resolve(
+          all
+            .filter((s) => s.status === 'RECORDING' || s.status === 'FINALIZING' || s.status === 'DOWNLOAD_FAILED')
+            .sort((a, b) => b.startedAt - a.startedAt)
+        );
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  public async getRecentSessions(limit = 10): Promise<SessionRecord[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('sessions', 'readonly');
+      const store = tx.objectStore('sessions');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const all: SessionRecord[] = req.result || [];
+        resolve(
+          all
+            .filter((s) => s.status !== 'PURGED')
+            .sort((a, b) => b.startedAt - a.startedAt)
+            .slice(0, limit)
+        );
       };
       req.onerror = () => reject(req.error);
     });
@@ -272,7 +300,7 @@ class RecorderDatabase {
     };
 
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(['chunks', 'sessions'], 'readwrite');
+      const tx = db.transaction(['chunks', 'sessions'], 'readwrite', { durability: 'strict' });
       const chunkStore = tx.objectStore('chunks');
       const sessionStore = tx.objectStore('sessions');
 
@@ -331,6 +359,8 @@ class RecorderDatabase {
       };
 
       req.onerror = () => reject(req.error);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted while assembling session blob'));
     });
   }
 
@@ -596,6 +626,7 @@ class RecorderDatabase {
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted while saving attendance'));
     });
   }
 
@@ -758,6 +789,7 @@ class RecorderDatabase {
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted while deleting session'));
     });
   }
 }
