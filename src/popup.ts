@@ -62,9 +62,11 @@ chrome.runtime.onMessage.addListener((msg) => {
       updateRecordingStats(msg.chunkCount, msg.totalBytes);
     }
   }
-  if (msg?.type === 'RECORDING_SAVED') toast(`Video saved: ${msg.filename || 'recording.webm'}`);
+  if (msg?.type === 'RECORDING_SAVED') toast(`Video saved: ${msg.filename || 'recording'}`);
   if (msg?.type === 'TRANSCRIPT_SAVED') toast(`Transcript saved: ${msg.filename || 'transcript.txt'}`);
   if (msg?.type === 'ATTENDANCE_SAVED') toast(`Attendance saved: ${msg.filename || 'attendance.csv'}`);
+  if (msg?.type === 'RECORDING_WARNING') toast(msg.message || 'Recording warning');
+  if (msg?.type === 'RECORDING_ERROR') toast(`Recording error: ${msg.error || msg.message || 'unknown error'}`);
   if (msg?.type === 'WEBHOOK_ERROR') toast(`Webhook failed: ${msg.error || 'unknown error'}`);
   if (msg?.type === 'LOW_DISK_WARNING') {
     if (lowDiskBanner && lowDiskMb) {

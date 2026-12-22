@@ -1,6 +1,8 @@
 // src/settings.ts
 // Configuration schema and storage manager for Meet Recorder extension.
 
+import type { VideoFormatPreference } from './mediaCodec';
+
 export interface ExtensionSettings {
   saveVideo: boolean;
   saveTxtTranscript: boolean;
@@ -15,6 +17,7 @@ export interface ExtensionSettings {
   webhookSecret: string;
   webhookIncludeFullTranscript: boolean;
   videoQuality: '1080p' | '720p' | 'max';
+  videoFormat: VideoFormatPreference;
   autoMixMic: boolean;
   noiseSuppression: boolean;
   autoStopOnExit: boolean;
@@ -92,6 +95,7 @@ const DEFAULT_SETTINGS: ExtensionSettings = {
   webhookSecret: '',
   webhookIncludeFullTranscript: false,
   videoQuality: '1080p',
+  videoFormat: 'mp4-hevc',
   autoMixMic: true,
   noiseSuppression: true,
   autoStopOnExit: true,
@@ -117,10 +121,20 @@ function writeLocalStorageCache(settings: ExtensionSettings): void {
   } catch {}
 }
 
+const VALID_VIDEO_FORMATS = new Set<VideoFormatPreference>(['mp4-hevc', 'mp4-h264', 'webm']);
+
+function normalizeVideoFormat(value: unknown): VideoFormatPreference {
+  return typeof value === 'string' && VALID_VIDEO_FORMATS.has(value as VideoFormatPreference)
+    ? (value as VideoFormatPreference)
+    : 'mp4-hevc';
+}
+
 export async function getSettings(): Promise<ExtensionSettings> {
   return new Promise((resolve) => {
     const fallbackTimer = setTimeout(() => {
-      resolve({ ...DEFAULT_SETTINGS, ...(readLocalStorageFallback() || {}) });
+      const merged: ExtensionSettings = { ...DEFAULT_SETTINGS, ...(readLocalStorageFallback() || {}) };
+      merged.videoFormat = normalizeVideoFormat(merged.videoFormat);
+      resolve(merged);
     }, 3000);
 
     const resolveWith = (data: any) => {
@@ -130,6 +144,7 @@ export async function getSettings(): Promise<ExtensionSettings> {
         ...(readLocalStorageFallback() || {}),
         ...(data || {}),
       };
+      merged.videoFormat = normalizeVideoFormat(merged.videoFormat);
       if (data) writeLocalStorageCache(merged);
       resolve(merged);
     };

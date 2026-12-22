@@ -32,11 +32,7 @@
       <div id="view-main" class="view">
         <!-- Crash / Orphaned recording recovery card -->
         <div id="recovery-card">
-          <p id="recovery-msg">Unfinished recording detected from previous session.</p>
-          <div class="card-actions">
-            <button id="recover-btn">Recover & Save</button>
-            <button id="discard-btn">Discard</button>
-          </div>
+          <div id="recovery-list" style="display: flex; flex-direction: column; gap: 8px;"></div>
         </div>
 
         <!-- Live Recording Timer Card -->
@@ -136,6 +132,15 @@
           <span id="auto-save-text">Automatically saves video &amp; transcript on stop</span>
         </div>
 
+        <!-- Collapsible Recent Recordings / Recovery Library -->
+        <details id="recent-recordings-section" style="margin-top: 10px; background: var(--surface); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 8px 10px; display: none;">
+          <summary style="cursor: pointer; font-size: 11px; font-weight: 600; color: var(--text-secondary); list-style: none; display: flex; align-items: center; justify-content: space-between; outline: none;">
+            <span>Recent Recordings</span>
+            <span id="recent-recordings-count" style="font-size: 10px; font-weight: 500; color: var(--text-muted);"></span>
+          </summary>
+          <div id="recent-recordings-list" style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 180px; overflow-y: auto;"></div>
+        </details>
+
         <div class="shortcut-hint">
           Shortcut: <kbd>Alt</kbd> + <kbd>R</kbd> to toggle
         </div>
@@ -159,7 +164,7 @@
           <div class="toggle-item">
             <div class="toggle-label">
               <span class="toggle-title">Video Recording</span>
-              <span class="toggle-desc">Download captured video (.webm)</span>
+              <span class="toggle-desc">Download captured video (.mp4 / .webm)</span>
             </div>
             <label class="switch">
               <input type="checkbox" id="setting-save-video" checked />
@@ -279,6 +284,13 @@
             <option value="720p">720p HD (30 FPS) - Compact file size</option>
             <option value="max">Native / Up to 4K (60 FPS)</option>
           </select>
+          <div class="toggle-desc" style="margin: 10px 0 4px;">Output format &amp; codec:</div>
+          <select id="setting-video-format" class="select-quality" aria-label="Output video format">
+            <option value="mp4-hevc">MP4 (H.265/HEVC + AAC) - Default</option>
+            <option value="mp4-h264">MP4 (H.264 + AAC) - Wide compatibility</option>
+            <option value="webm">WebM (VP9 + Opus) - Crash-repairable</option>
+          </select>
+          <div id="format-support-hint" class="toggle-desc" style="margin-top: 5px;"></div>
         </div>
 
         <!-- Section: Audio & Mic -->

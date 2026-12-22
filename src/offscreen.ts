@@ -1,6 +1,6 @@
 // src/offscreen.ts
 // Production-Ready Offscreen Recording Engine:
-// - Direct IndexedDB 5s chunk streaming (MeetRecorderDB)
+// - Direct IndexedDB 2s chunk streaming (MeetRecorderDB) with mirroring & retry queue
 // - Strict Web Audio routing topology (no sidetone, tab audio to local speakers)
 // - Google Meet mute sync via GainNode
 // - Zero-dependency EBML duration patching (scrubbable WebM)
@@ -10,6 +10,12 @@
 import { recorderDB, AttendeeRecord, ATTENDANCE_ABSENCE_GAP_MS, normalizeAttendeeKey } from './db';
 import { fixWebmDuration } from './webmFix';
 import { getSettings, ExtensionSettings } from './settings';
+import {
+  CodecSelection,
+  getOrderedCodecCandidates,
+  getRecommendedAudioBitrate,
+  getRecommendedVideoBitrate,
+} from './mediaCodec';
 import {
   ActiveDiskStream,
   abortDiskStream,
@@ -25,6 +31,17 @@ window.addEventListener('unhandledrejection', (e: any) => {
   console.error('[offscreen] unhandledrejection', e?.reason || e);
 });
 window.addEventListener('beforeunload', () => {
+  void flushCaptionBuffer();
+  if (mediaRecorder && (mediaRecorder.state === 'recording' || mediaRecorder.state === 'paused')) {
+    try {
+      if (mediaRecorder.state === 'recording') {
+        mediaRecorder.requestData();
+      }
+    } catch {}
+    try {
+      mediaRecorder.stop();
+    } catch {}
+  }
   cleanupStreams();
 });
 console.log('[offscreen] script loaded');
@@ -110,11 +127,15 @@ let sessionStartTime = 0;
 let chunkSequence = 0;
 let recordedBytes = 0;
 let recordedChunks = 0;
+let failedChunkCount = 0;
+let persistentStorageRequested = false;
 let capturing = false;
 let isPaused = false;
 let totalPausedTime = 0;
 let lastPauseTime = 0;
 let finalizePromise: Promise<void> | null = null;
+let sessionDonePromise: Promise<void> | null = null;
+let resolveSessionDone: (() => void) | null = null;
 let lastSavePayload: any = null;
 let activeDiskStream: ActiveDiskStream | null = null;
 
@@ -129,7 +150,82 @@ function getActiveDuration() {
 }
 
 const LOW_DISK_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500 MB
+const CHUNK_TIMESLICE_MS = 2000;
+const CHUNK_WRITE_MAX_RETRIES = 3;
 let lowDiskWarnedForSession = false;
+
+function emitEvent(payload: Record<string, any>): void {
+  try {
+    getPort().postMessage(payload);
+  } catch {}
+  try {
+    chrome.runtime.sendMessage(payload).catch(() => {});
+  } catch {}
+}
+
+function safeResolveSessionDone(): void {
+  if (resolveSessionDone) {
+    const done = resolveSessionDone;
+    resolveSessionDone = null;
+    done();
+  }
+}
+
+async function requestPersistentStorageOnce(): Promise<void> {
+  if (persistentStorageRequested) return;
+  persistentStorageRequested = true;
+  try {
+    if (!navigator.storage?.persist) return;
+    const granted = await navigator.storage.persist();
+    log(`Persistent storage request result: ${granted}`);
+  } catch (err) {
+    log('Persistent storage request failed (non-fatal):', err);
+  }
+}
+
+async function writeChunkWithRetry(sessionId: string, seq: number, data: Blob): Promise<boolean> {
+  let lastErr: any = null;
+  for (let attempt = 0; attempt <= CHUNK_WRITE_MAX_RETRIES; attempt++) {
+    try {
+      await recorderDB.writeChunk(sessionId, seq, data);
+      return true;
+    } catch (err: any) {
+      lastErr = err;
+      const errName = err?.name || '';
+      const errMsg = String(err?.message || err || '');
+      if (errName === 'QuotaExceededError' || errMsg.includes('QuotaExceeded')) {
+        lowDiskWarnedForSession = true;
+        log(`QuotaExceededError writing chunk seq=${seq}`);
+        emitEvent({
+          type: 'LOW_DISK_WARNING',
+          availableMB: 0,
+          reason: 'quota_exceeded',
+          tabId: activeTabId,
+        });
+      }
+      if (attempt < CHUNK_WRITE_MAX_RETRIES) {
+        const delayMs = 200 * Math.pow(2, attempt);
+        log(
+          `Retrying chunk seq=${seq} write (attempt ${attempt + 1}/${CHUNK_WRITE_MAX_RETRIES}) in ${delayMs}ms:`,
+          err
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  failedChunkCount++;
+  log(`Failed to write chunk seq=${seq} to IndexedDB after ${CHUNK_WRITE_MAX_RETRIES} retries:`, lastErr);
+  emitEvent({
+    type: 'RECORDING_ERROR',
+    code: 'CHUNK_WRITE_FAILED',
+    sessionId,
+    seq,
+    failedChunkCount,
+    error: String(lastErr?.message || lastErr),
+    tabId: activeTabId,
+  });
+  return false;
+}
 
 async function checkDiskQuota(): Promise<void> {
   if (lowDiskWarnedForSession) return;
@@ -142,10 +238,7 @@ async function checkDiskQuota(): Promise<void> {
         lowDiskWarnedForSession = true;
         const availableMB = Math.round(availableBytes / (1024 * 1024));
         log(`Low disk space warning: ${availableMB} MB available`);
-        try {
-          getPort().postMessage({ type: 'LOW_DISK_WARNING', availableMB, tabId: activeTabId });
-        } catch {}
-        chrome.runtime.sendMessage({ type: 'LOW_DISK_WARNING', availableMB, tabId: activeTabId }).catch(() => {});
+        emitEvent({ type: 'LOW_DISK_WARNING', availableMB, tabId: activeTabId });
       }
     }
   } catch {}
@@ -168,6 +261,7 @@ setInterval(() => {
         realStartTime: sessionStartTime,
         chunkCount: recordedChunks,
         totalBytes: recordedBytes,
+        failedChunkCount,
       });
     } catch {}
     if (keepaliveTick % 3 === 0) {
@@ -490,7 +584,15 @@ async function captureWithStreamId(
     try {
       const videoOnlyConstraints = makeConstraints(streamId, source, videoQuality);
       videoOnlyConstraints.audio = false;
-      return await navigator.mediaDevices.getUserMedia(videoOnlyConstraints);
+      const fallbackStream = await navigator.mediaDevices.getUserMedia(videoOnlyConstraints);
+      emitEvent({
+        type: 'RECORDING_WARNING',
+        code: 'VIDEO_ONLY_FALLBACK',
+        message: 'Tab audio capture failed; recording video only without tab audio.',
+        error: String(err?.message || err),
+        tabId: activeTabId,
+      });
+      return fallbackStream;
     } catch (err2: any) {
       throw new Error(`Capture failed. Primary: ${err.message}. Video-only fallback: ${err2.message}.`);
     }
@@ -540,348 +642,474 @@ async function prepareAndRecord(
     await audioContext.resume().catch(() => {});
   }
 
-  // Audio-aware Codec Selection
+  // Audio-aware Codec Selection (defaults to MP4 H.265/HEVC + AAC with runtime fallback probing).
+  // We probe new MediaRecorder() + start() BEFORE creating the IDB session or opening the disk stream
+  // so a failed codec candidate never leaves an orphaned empty RECORDING session behind.
   const hasAudio = mixedStream.getAudioTracks().length > 0;
-  let mime = 'video/webm';
-  if (hasAudio) {
-    // Priority: VP9 (sharp slides/text) -> MP4 (H.264) -> VP8
-    if (MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')) {
-      mime = 'video/webm;codecs=vp9,opus';
-    } else if (MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2')) {
-      mime = 'video/mp4;codecs=avc1,mp4a.40.2';
-    } else if (MediaRecorder.isTypeSupported('video/mp4')) {
-      mime = 'video/mp4';
-    } else if (MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')) {
-      mime = 'video/webm;codecs=vp8,opus';
+  const preferredFormat = settings.videoFormat || 'mp4-hevc';
+  const candidates = getOrderedCodecCandidates(preferredFormat, hasAudio, settings.videoQuality);
+
+  let chosen: CodecSelection | null = null;
+  let activeRecorder: MediaRecorder | null = null;
+  let earlyProbeChunks: Blob[] = [];
+  let lastCodecError: unknown = null;
+
+  for (const candidate of candidates) {
+    const videoBitsPerSecond = getRecommendedVideoBitrate(settings.videoQuality, candidate.tier);
+    const recorderOptions: MediaRecorderOptions = {
+      mimeType: candidate.mime,
+      videoBitsPerSecond,
+    };
+    if (hasAudio) {
+      recorderOptions.audioBitsPerSecond = getRecommendedAudioBitrate(candidate.container);
     }
-  } else {
-    // Video-only stream fallback: omit audio codecs to prevent MediaRecorder initialization failure
-    log('Stream has no audio tracks; selecting video-only container codec');
-    if (MediaRecorder.isTypeSupported('video/webm;codecs=vp9')) {
-      mime = 'video/webm;codecs=vp9';
-    } else if (MediaRecorder.isTypeSupported('video/mp4;codecs=avc1')) {
-      mime = 'video/mp4;codecs=avc1';
-    } else if (MediaRecorder.isTypeSupported('video/webm')) {
-      mime = 'video/webm';
+
+    const probeChunks: Blob[] = [];
+    let candidateRecorder: MediaRecorder | null = null;
+
+    try {
+      log(
+        `Probing recording codec: ${candidate.codecLabel} (${candidate.mime}, hasAudio=${hasAudio}, vBps=${videoBitsPerSecond}, aBps=${recorderOptions.audioBitsPerSecond ?? 'none'})`
+      );
+      candidateRecorder = new MediaRecorder(mixedStream, recorderOptions);
+      const recorderRef = candidateRecorder;
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(startTimeout);
+          if (err !== undefined) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
+
+        const startTimeout = setTimeout(() => {
+          finish(new Error(`MediaRecorder did not start for ${candidate.mime} (timeout)`));
+        }, 5000);
+
+        recorderRef.onstart = () => finish();
+        recorderRef.onerror = (e: any) => {
+          const errName = e?.error?.name || e?.name || 'MediaRecorder error';
+          const errMsg = e?.error?.message || e?.message || String(errName);
+          finish(new Error(errMsg));
+        };
+        recorderRef.ondataavailable = (e: BlobEvent) => {
+          if (e.data && e.data.size > 0) {
+            probeChunks.push(e.data);
+          }
+        };
+
+        // Start with 2-second interval (2s max loss window on sudden power loss)
+        recorderRef.start(CHUNK_TIMESLICE_MS);
+      });
+
+      chosen = candidate;
+      activeRecorder = recorderRef;
+      earlyProbeChunks = probeChunks;
+      break;
+    } catch (err: any) {
+      lastCodecError = err;
+      log(`Codec candidate failed (${candidate.mime}):`, err?.message || err);
+      if (candidateRecorder) {
+        candidateRecorder.onstart = null;
+        candidateRecorder.onerror = null;
+        candidateRecorder.ondataavailable = null;
+        candidateRecorder.onstop = null;
+        try {
+          if (candidateRecorder.state === 'recording' || candidateRecorder.state === 'paused') {
+            candidateRecorder.stop();
+          }
+        } catch {}
+      }
+      probeChunks.length = 0;
     }
   }
 
-  // Initialize unique session in MeetRecorderDB
-  activeSessionId = crypto.randomUUID();
-  sessionStartTime = Date.now();
-  totalPausedTime = 0;
-  lastPauseTime = 0;
-  chunkSequence = 0;
-  recordedBytes = 0;
-  recordedChunks = 0;
-  lowDiskWarnedForSession = false;
-  void checkDiskQuota();
-
-  await recorderDB.createSession(activeSessionId, meetingId, mime);
-  log(`Created recording session in IndexedDB: ${activeSessionId} (${mime}, hasAudio=${hasAudio})`);
-
-  // Optional direct-to-disk streaming via File System Access API (zero-OOM for multi-hour calls)
-  const suffixForStream = (meetingId || 'google-meet').replace(/[/\\?%*:|"<>]/g, '-');
-  const extForStream = mime.includes('mp4') ? 'mp4' : 'webm';
-  const diskFilename = `GoogleMeet-Recording-${suffixForStream}-${sessionStartTime}.${extForStream}`;
-  activeDiskStream = settings.saveVideo ? await openDiskStreamIfReady(diskFilename) : null;
-  if (activeDiskStream) {
-    log(`Direct-to-disk streaming enabled: ${activeDiskStream.fileName}`);
+  if (!chosen || !activeRecorder) {
+    const errMsg = (lastCodecError as any)?.message || String(lastCodecError || 'No supported MediaRecorder codec');
+    throw new Error(`Failed to start MediaRecorder with any supported codec: ${errMsg}`);
   }
 
-  const bitRates: Record<string, number> = {
-    '720p': 2_500_000,
-    '1080p': 8_000_000,
-    max: 14_000_000,
-  };
-  const videoBitsPerSecond = bitRates[settings.videoQuality] || 8_000_000;
-
-  const recorderOptions: MediaRecorderOptions = {
-    mimeType: mime,
-    videoBitsPerSecond,
-  };
-  if (hasAudio) {
-    recorderOptions.audioBitsPerSecond = 192_000;
+  const mime = chosen.mime;
+  mediaRecorder = activeRecorder;
+  capturing = true;
+  isPaused = false;
+  log(`Selected recording codec: ${chosen.codecLabel} (${mime}, hasAudio=${hasAudio})`);
+  if (chosen.fellBack && chosen.reason) {
+    emitEvent({
+      type: 'RECORDING_WARNING',
+      code: 'CODEC_FALLBACK',
+      message: chosen.reason,
+      tabId: activeTabId,
+    });
   }
 
-  mediaRecorder = new MediaRecorder(mixedStream, recorderOptions);
+  // Resolves only after mediaRecorder.onstop finishes compiling & dispatching OFFSCREEN_SAVE,
+  // avoiding the race where OFFSCREEN_STOP checks finalizePromise before onstop fires asynchronously.
+  sessionDonePromise = new Promise<void>((resolve) => {
+    resolveSessionDone = resolve;
+  });
 
   // Track pending IndexedDB chunk write promises to guarantee 100% data integrity on stop
   const pendingChunkWrites = new Set<Promise<void>>();
+  let initReady = false;
 
-  const started = new Promise<void>((resolve, reject) => {
-    const startTimeout = setTimeout(() => reject(new Error('MediaRecorder did not start (timeout)')), 5000);
+  // FR-MEM-1 & FR-MEM-2: Mirror chunks directly to IndexedDB (and disk stream if configured) every 2 seconds.
+  // Chunks are NOT retained in heap memory!
+  const handleDataAvailable = (data: Blob) => {
+    if (!data || data.size <= 0 || !activeSessionId) return;
+    const currentId = activeSessionId;
+    const seq = chunkSequence++;
+    const chunkSize = data.size;
 
-    mediaRecorder!.onstart = () => {
-      clearTimeout(startTimeout);
-      capturing = true;
-      isPaused = false;
-      pushState(true, {
+    // If direct-to-disk streaming is enabled, write to disk stream in parallel
+    if (activeDiskStream && !activeDiskStream.failed) {
+      const diskPromise = enqueueDiskChunk(activeDiskStream, data).catch((err) => {
+        log(`Direct-to-disk chunk write failed (seq=${seq}); IndexedDB mirror remains intact:`, err);
+      });
+      pendingChunkWrites.add(diskPromise);
+      diskPromise.finally(() => {
+        pendingChunkWrites.delete(diskPromise);
+      });
+    }
+
+    // Always mirror chunks 0..N to IndexedDB so disk-stream failure never loses earlier chunks
+    const idbPromise = (async () => {
+      const committed = await writeChunkWithRetry(currentId, seq, data);
+      if (committed) {
+        recordedChunks++;
+        recordedBytes += chunkSize;
+      }
+      pushState(capturing, {
         sessionId: activeSessionId,
         startedAt: getEffectiveStartTime(),
         realStartTime: sessionStartTime,
-        paused: false,
+        paused: isPaused,
+        chunkCount: recordedChunks,
+        totalBytes: recordedBytes,
+        failedChunkCount,
       });
-      log('MediaRecorder started with 5s timeslice chunking');
-      resolve();
-    };
+    })();
+    pendingChunkWrites.add(idbPromise);
+    idbPromise.finally(() => {
+      pendingChunkWrites.delete(idbPromise);
+    });
+  };
 
-    mediaRecorder!.onerror = (e: any) => {
-      clearTimeout(startTimeout);
-      log('MediaRecorder error', e);
-      cleanupStreams();
-      clearCaptionBuffer();
-      if (activeDiskStream) {
-        void abortDiskStream(activeDiskStream);
-        activeDiskStream = null;
+  mediaRecorder.ondataavailable = (e: BlobEvent) => {
+    if (e.data && e.data.size > 0) {
+      if (!initReady) {
+        earlyProbeChunks.push(e.data);
+      } else {
+        handleDataAvailable(e.data);
       }
-      capturing = false;
-      isPaused = false;
-      activeSessionId = null;
-      activeTabId = null;
-      activeMeetingId = 'google-meet';
-      sessionStartTime = 0;
-      totalPausedTime = 0;
-      lastPauseTime = 0;
-      pushState(false, { startedAt: 0, realStartTime: 0 });
-      reject(new Error(e?.name || 'MediaRecorder error'));
-    };
+    }
+  };
 
-    // FR-MEM-1 & FR-MEM-2: Direct write to disk stream (if configured) or IndexedDB every 5 seconds.
-    // Chunks are NOT retained in heap memory!
-    mediaRecorder!.ondataavailable = (e: BlobEvent) => {
-      if (e.data && e.data.size > 0 && activeSessionId) {
-        recordedChunks++;
-        recordedBytes += e.data.size;
-        pushState(true, {
-          sessionId: activeSessionId,
-          startedAt: getEffectiveStartTime(),
-          realStartTime: sessionStartTime,
-          paused: isPaused,
-          chunkCount: recordedChunks,
-          totalBytes: recordedBytes,
-        });
-        if (activeDiskStream && !activeDiskStream.failed) {
-          const writePromise = enqueueDiskChunk(activeDiskStream, e.data);
-          pendingChunkWrites.add(writePromise);
-          writePromise.finally(() => {
-            pendingChunkWrites.delete(writePromise);
-          });
-          return;
+  mediaRecorder.onerror = (e: any) => {
+    const errName = e?.error?.name || e?.name || 'MediaRecorder error';
+    const errMsg = e?.error?.message || e?.message || String(errName);
+    log('MediaRecorder error (non-destructive recovery):', errName, errMsg, e);
+    emitEvent({
+      type: 'RECORDING_ERROR',
+      code: 'MEDIA_RECORDER_ERROR',
+      sessionId: activeSessionId,
+      error: errMsg,
+      tabId: activeTabId,
+    });
+
+    const failedSessionId = activeSessionId;
+    void flushCaptionBuffer();
+    if (failedSessionId) {
+      void recorderDB
+        .updateSessionStatus(failedSessionId, 'FINALIZING', Date.now())
+        .catch((dbErr) => log('Failed to mark session FINALIZING after error:', dbErr));
+    }
+
+    if (!capturing) {
+      safeResolveSessionDone();
+      return;
+    }
+
+    // Preserve committed chunks and attempt graceful stop so onstop finalizes whatever exists in IDB
+    if (mediaRecorder && (mediaRecorder.state === 'recording' || mediaRecorder.state === 'paused')) {
+      try {
+        if (mediaRecorder.state === 'recording') {
+          mediaRecorder.requestData();
         }
-        const seq = chunkSequence++;
-        const currentId = activeSessionId;
-        const writePromise = recorderDB.writeChunk(currentId, seq, e.data);
-        pendingChunkWrites.add(writePromise);
-        writePromise
-          .catch((err) => {
-            log(`Failed to write chunk seq=${seq} to IndexedDB:`, err);
-          })
-          .finally(() => {
-            pendingChunkWrites.delete(writePromise);
-          });
-      }
-    };
+      } catch {}
+      try {
+        mediaRecorder.stop();
+      } catch {}
+      // Safety fallback in case onstop never fires after an encoder error
+      setTimeout(() => {
+        safeResolveSessionDone();
+      }, 3000);
+    } else {
+      safeResolveSessionDone();
+    }
+  };
 
-    mediaRecorder!.onstop = () => {
-      log('MediaRecorder stopped. Finalizing session...');
-      const finishedSessionId = activeSessionId;
-      const durationMs = Math.max(1000, getActiveDuration());
+  // Initialize unique session in MeetRecorderDB and optional direct-to-disk stream
+  const initPromise = (async () => {
+    activeSessionId = crypto.randomUUID();
+    sessionStartTime = Date.now();
+    totalPausedTime = 0;
+    lastPauseTime = 0;
+    chunkSequence = 0;
+    recordedBytes = 0;
+    recordedChunks = 0;
+    failedChunkCount = 0;
+    lowDiskWarnedForSession = false;
+    void requestPersistentStorageOnce();
+    void checkDiskQuota();
 
-      finalizePromise = (async () => {
+    await recorderDB.createSession(activeSessionId, meetingId, mime);
+    log(`Created recording session in IndexedDB: ${activeSessionId} (${mime}, hasAudio=${hasAudio})`);
+
+    // Optional direct-to-disk streaming via File System Access API (zero-OOM for multi-hour calls)
+    const suffixForStream = (meetingId || 'google-meet').replace(/[/\\?%*:|"<>]/g, '-');
+    const extForStream = chosen.container === 'mp4' ? 'mp4' : 'webm';
+    const diskFilename = `GoogleMeet-Recording-${suffixForStream}-${sessionStartTime}.${extForStream}`;
+    activeDiskStream = settings.saveVideo ? await openDiskStreamIfReady(diskFilename) : null;
+    if (activeDiskStream) {
+      log(`Direct-to-disk streaming enabled: ${activeDiskStream.fileName}`);
+    }
+
+    initReady = true;
+    const buffered = earlyProbeChunks;
+    earlyProbeChunks = [];
+    for (const chunk of buffered) {
+      handleDataAvailable(chunk);
+    }
+
+    pushState(true, {
+      sessionId: activeSessionId,
+      startedAt: getEffectiveStartTime(),
+      realStartTime: sessionStartTime,
+      paused: false,
+    });
+    log(`MediaRecorder started with ${CHUNK_TIMESLICE_MS / 1000}s timeslice chunking`);
+  })();
+
+  mediaRecorder.onstop = () => {
+    log('MediaRecorder stopped. Finalizing session...');
+    const durationMs = Math.max(1000, getActiveDuration());
+
+    finalizePromise = (async () => {
+      let finishedSessionId = activeSessionId;
+      try {
         try {
-          if (!finishedSessionId) throw new Error('No active session ID on stop');
-
-          // CRITICAL: Await all in-flight chunk writes so final seconds are never truncated
-          if (pendingChunkWrites.size > 0) {
-            log(`Flushing ${pendingChunkWrites.size} in-flight chunk write(s) before assembly...`);
-            await Promise.all(Array.from(pendingChunkWrites));
-            log('All chunk writes committed to IndexedDB');
-          }
-
-          // Flush any debounced caption writes before compiling transcript files
-          await flushCaptionBuffer();
-
-          await recorderDB.updateSessionStatus(finishedSessionId, 'FINALIZING', Date.now());
-
-          // 1 & 2. If direct-to-disk streaming was active, finalize stream directly with zero heap buffering
-          let streamedToDisk = false;
-          let videoBlobUrl: string | undefined;
-          let streamedFilename: string | undefined;
-
-          if (activeDiskStream) {
-            const diskStream = activeDiskStream;
-            activeDiskStream = null;
-            streamedToDisk = await closeDiskStream(diskStream, durationMs);
-            if (streamedToDisk) {
-              streamedFilename = diskStream.fileName;
-              log(`Direct-to-disk recording saved: ${diskStream.fileName} (${diskStream.bytesWritten} bytes)`);
-            } else {
-              log('Direct-to-disk stream failed; checking IndexedDB fallback chunks');
-            }
-          }
-
-          if (!streamedToDisk) {
-            // Memory-safe chunk assembly from IndexedDB
-            log('Assembling video blob via IndexedDB cursor...');
-            const rawBlob = await recorderDB.assembleSessionBlob(finishedSessionId, mime);
-
-            // Format-aware duration + SeekHead + Cues handling
-            let finalVideoBlob = rawBlob;
-            const isWebm = mime.includes('webm');
-            if (isWebm) {
-              log(`Patching EBML duration/SeekHead/Cues for WebM (${durationMs}ms)...`);
-              finalVideoBlob = await fixWebmDuration(rawBlob, durationMs);
-              log(`EBML patched: seekable blob size=${finalVideoBlob.size} bytes`);
-            } else {
-              log(`MP4 container assembled: size=${finalVideoBlob.size} bytes`);
-            }
-            videoBlobUrl = URL.createObjectURL(finalVideoBlob);
-          }
-
-          // 3. Subtitle, Plain Text, SRT, Markdown, and JSON compilation
-          const vttContent = await recorderDB.generateWebVTT(finishedSessionId);
-          const vttBlob = new Blob([vttContent], { type: 'text/vtt' });
-
-          const txtContent = await recorderDB.generatePlainText(finishedSessionId);
-          const txtBlob = new Blob([txtContent], { type: 'text/plain' });
-
-          const srtContent = await recorderDB.generateSRT(finishedSessionId);
-          const srtBlob = new Blob([srtContent || ''], { type: 'application/x-subrip' });
-
-          // 4. Attendance Sheet compilation
-          const sessionAttendance =
-            pendingAttendance.length > 0 ? pendingAttendance : await recorderDB.getAttendance(finishedSessionId);
-
-          if (pendingAttendance.length > 0) {
-            await recorderDB.saveAttendance(finishedSessionId, pendingAttendance).catch(() => {});
-          }
-
-          const endedAt = Date.now();
-          const attendanceCsv = recorderDB.generateAttendanceCSV(
-            sessionAttendance,
-            meetingId || 'google-meet',
-            sessionStartTime,
-            endedAt
-          );
-          const attendanceBlob = new Blob([attendanceCsv], { type: 'text/csv;charset=utf-8' });
-
-          const mdContent = await recorderDB.generateMarkdown(finishedSessionId, sessionAttendance, endedAt);
-          const mdBlob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
-
-          const jsonContent = await recorderDB.generateJSON(finishedSessionId, sessionAttendance, endedAt);
-          const jsonBlob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
-
-          // Filenames
-          const suffix = (meetingId || 'google-meet').replace(/[/\\?%*:|"<>]/g, '-');
-
-          const timestamp = endedAt;
-          const ext = mime.includes('mp4') ? 'mp4' : 'webm';
-          const videoFilename = streamedFilename || `GoogleMeet-Recording-${suffix}-${timestamp}.${ext}`;
-          const txtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.txt`;
-          const vttFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.vtt`;
-          const srtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.srt`;
-          const mdFilename = `GoogleMeet-Notes-${suffix}-${timestamp}.md`;
-          const jsonFilename = `GoogleMeet-Session-${suffix}-${timestamp}.json`;
-          const attendanceFilename = `GoogleMeet-Attendance-${suffix}-${timestamp}.csv`;
-
-          const txtBlobUrl = URL.createObjectURL(txtBlob);
-          const vttBlobUrl = URL.createObjectURL(vttBlob);
-          const srtBlobUrl = URL.createObjectURL(srtBlob);
-          const mdBlobUrl = URL.createObjectURL(mdBlob);
-          const jsonBlobUrl = URL.createObjectURL(jsonBlob);
-          const attendanceBlobUrl = URL.createObjectURL(attendanceBlob);
-
-          // Data URLs as bulletproof fallback that survives context isolation
-          const txtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(txtContent)}`;
-          const vttDataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(vttContent)}`;
-          const srtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(srtContent)}`;
-          const mdDataUrl = `data:text/markdown;charset=utf-8,${encodeURIComponent(mdContent)}`;
-          const jsonDataUrl = `data:application/json;charset=utf-8,${encodeURIComponent(jsonContent)}`;
-          const attendanceDataUrl = `data:text/csv;charset=utf-8,${encodeURIComponent(attendanceCsv)}`;
-
-          await recorderDB.updateSessionStatus(finishedSessionId, 'COMPLETED', endedAt);
-
-          const savePayload = {
-            type: 'OFFSCREEN_SAVE',
-            sessionId: finishedSessionId,
-            meetingId: meetingId || 'google-meet',
-            startedAt: sessionStartTime,
-            endedAt,
-            durationMs,
-            attendeeCount: sessionAttendance.length,
-            transcriptPreview: txtContent.slice(0, 4000),
-            fullTranscript: txtContent,
-            streamedToDisk,
-            videoBlobUrl,
-            videoFilename,
-            txtBlobUrl,
-            txtDataUrl,
-            txtFilename,
-            vttBlobUrl,
-            vttDataUrl,
-            vttFilename,
-            srtBlobUrl,
-            srtDataUrl,
-            srtFilename,
-            mdBlobUrl,
-            mdDataUrl,
-            mdFilename,
-            jsonBlobUrl,
-            jsonDataUrl,
-            jsonFilename,
-            attendanceBlobUrl,
-            attendanceDataUrl,
-            attendanceFilename,
-          };
-
-          lastSavePayload = savePayload;
-
-          // Transmit save instructions to background via runtime.sendMessage (reliably wakes suspended MV3 SW),
-          // falling back to port only if sendMessage wasn't acknowledged.
-          for (let attempt = 0; attempt < 4; attempt++) {
-            let acked = false;
-            try {
-              const res = await chrome.runtime.sendMessage(savePayload);
-              if (res?.ok) acked = true;
-            } catch {}
-            if (acked) break;
-            try {
-              getPort().postMessage(savePayload);
-            } catch {}
-            await new Promise((r) => setTimeout(r, 250));
-          }
-
-          log('OFFSCREEN_SAVE dispatched for video, text transcript, subtitles, and attendance sheet');
-        } catch (err) {
-          log('Finalization error:', err);
-        } finally {
-          pendingChunkWrites.clear();
-          pendingAttendance = [];
-          // Completely release all capture tracks so Chrome immediately un-mutes
-          // native tab audio and clears active capture state for subsequent recordings.
-          cleanupStreams();
-          clearCaptionBuffer();
-          if (activeDiskStream) {
-            void abortDiskStream(activeDiskStream);
-            activeDiskStream = null;
-          }
-          capturing = false;
-          isPaused = false;
-          activeSessionId = null;
-          activeTabId = null;
-          activeMeetingId = 'google-meet';
-          sessionStartTime = 0;
-          totalPausedTime = 0;
-          lastPauseTime = 0;
-          pushState(false, { startedAt: 0, realStartTime: 0 });
+          await initPromise;
+        } catch (initErr) {
+          log('Session initialization failed before stop finalization:', initErr);
         }
-      })();
-    };
-  });
+        finishedSessionId = activeSessionId;
+        if (!finishedSessionId) throw new Error('No active session ID on stop');
 
-  // Start with 5-second interval
-  mediaRecorder.start(5000);
+        // CRITICAL: Await all in-flight chunk writes so final seconds are never truncated
+        if (pendingChunkWrites.size > 0) {
+          log(`Flushing ${pendingChunkWrites.size} in-flight chunk write(s) before assembly...`);
+          await Promise.all(Array.from(pendingChunkWrites));
+          log('All chunk writes committed to IndexedDB');
+        }
+
+        // Flush any debounced caption writes before compiling transcript files
+        await flushCaptionBuffer();
+
+        await recorderDB.updateSessionStatus(finishedSessionId, 'FINALIZING', Date.now());
+
+        // 1 & 2. If direct-to-disk streaming was active, finalize stream directly with zero heap buffering
+        let streamedToDisk = false;
+        let bytesWritten = 0;
+        let videoBlobUrl: string | undefined;
+        let streamedFilename: string | undefined;
+
+        if (activeDiskStream) {
+          const diskStream = activeDiskStream;
+          activeDiskStream = null;
+          streamedToDisk = await closeDiskStream(diskStream, durationMs);
+          if (streamedToDisk) {
+            streamedFilename = diskStream.fileName;
+            bytesWritten = diskStream.bytesWritten;
+            log(`Direct-to-disk recording saved: ${diskStream.fileName} (${diskStream.bytesWritten} bytes)`);
+          } else {
+            log('Direct-to-disk stream failed; checking IndexedDB fallback chunks');
+          }
+        }
+
+        if (!streamedToDisk) {
+          // Memory-safe chunk assembly from IndexedDB
+          log('Assembling video blob via IndexedDB cursor...');
+          const rawBlob = await recorderDB.assembleSessionBlob(finishedSessionId, mime);
+
+          // Format-aware duration + SeekHead + Cues handling
+          let finalVideoBlob = rawBlob;
+          const isWebm = mime.includes('webm');
+          if (isWebm) {
+            log(`Patching EBML duration/SeekHead/Cues for WebM (${durationMs}ms)...`);
+            finalVideoBlob = await fixWebmDuration(rawBlob, durationMs);
+            log(`EBML patched: seekable blob size=${finalVideoBlob.size} bytes`);
+          } else {
+            log(`MP4 container assembled: size=${finalVideoBlob.size} bytes`);
+          }
+          bytesWritten = finalVideoBlob.size;
+          videoBlobUrl = URL.createObjectURL(finalVideoBlob);
+        }
+
+        // 3. Subtitle, Plain Text, SRT, Markdown, and JSON compilation
+        const vttContent = await recorderDB.generateWebVTT(finishedSessionId);
+        const vttBlob = new Blob([vttContent], { type: 'text/vtt' });
+
+        const txtContent = await recorderDB.generatePlainText(finishedSessionId);
+        const txtBlob = new Blob([txtContent], { type: 'text/plain' });
+
+        const srtContent = await recorderDB.generateSRT(finishedSessionId);
+        const srtBlob = new Blob([srtContent || ''], { type: 'application/x-subrip' });
+
+        // 4. Attendance Sheet compilation
+        const sessionAttendance =
+          pendingAttendance.length > 0 ? pendingAttendance : await recorderDB.getAttendance(finishedSessionId);
+
+        if (pendingAttendance.length > 0) {
+          await recorderDB.saveAttendance(finishedSessionId, pendingAttendance).catch(() => {});
+        }
+
+        const endedAt = Date.now();
+        const attendanceCsv = recorderDB.generateAttendanceCSV(
+          sessionAttendance,
+          meetingId || 'google-meet',
+          sessionStartTime,
+          endedAt
+        );
+        const attendanceBlob = new Blob([attendanceCsv], { type: 'text/csv;charset=utf-8' });
+
+        const mdContent = await recorderDB.generateMarkdown(finishedSessionId, sessionAttendance, endedAt);
+        const mdBlob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+
+        const jsonContent = await recorderDB.generateJSON(finishedSessionId, sessionAttendance, endedAt);
+        const jsonBlob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
+
+        // Filenames
+        const suffix = (meetingId || 'google-meet').replace(/[/\\?%*:|"<>]/g, '-');
+
+        const timestamp = endedAt;
+        const ext = chosen.container === 'mp4' ? 'mp4' : 'webm';
+        const videoFilename = streamedFilename || `GoogleMeet-Recording-${suffix}-${timestamp}.${ext}`;
+        const txtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.txt`;
+        const vttFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.vtt`;
+        const srtFilename = `GoogleMeet-Transcript-${suffix}-${timestamp}.srt`;
+        const mdFilename = `GoogleMeet-Notes-${suffix}-${timestamp}.md`;
+        const jsonFilename = `GoogleMeet-Session-${suffix}-${timestamp}.json`;
+        const attendanceFilename = `GoogleMeet-Attendance-${suffix}-${timestamp}.csv`;
+
+        const txtBlobUrl = URL.createObjectURL(txtBlob);
+        const vttBlobUrl = URL.createObjectURL(vttBlob);
+        const srtBlobUrl = URL.createObjectURL(srtBlob);
+        const mdBlobUrl = URL.createObjectURL(mdBlob);
+        const jsonBlobUrl = URL.createObjectURL(jsonBlob);
+        const attendanceBlobUrl = URL.createObjectURL(attendanceBlob);
+
+        // Data URLs as bulletproof fallback that survives context isolation
+        const txtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(txtContent)}`;
+        const vttDataUrl = `data:text/vtt;charset=utf-8,${encodeURIComponent(vttContent)}`;
+        const srtDataUrl = `data:text/plain;charset=utf-8,${encodeURIComponent(srtContent)}`;
+        const mdDataUrl = `data:text/markdown;charset=utf-8,${encodeURIComponent(mdContent)}`;
+        const jsonDataUrl = `data:application/json;charset=utf-8,${encodeURIComponent(jsonContent)}`;
+        const attendanceDataUrl = `data:text/csv;charset=utf-8,${encodeURIComponent(attendanceCsv)}`;
+
+        // Keep status as FINALIZING until background confirms download completion
+        await recorderDB.updateSessionStatus(finishedSessionId, 'FINALIZING', endedAt);
+
+        const savePayload = {
+          type: 'OFFSCREEN_SAVE',
+          sessionId: finishedSessionId,
+          meetingId: meetingId || 'google-meet',
+          startedAt: sessionStartTime,
+          endedAt,
+          durationMs,
+          attendeeCount: sessionAttendance.length,
+          transcriptPreview: txtContent.slice(0, 4000),
+          fullTranscript: txtContent,
+          streamedToDisk,
+          bytesWritten,
+          videoBlobUrl,
+          videoFilename,
+          txtBlobUrl,
+          txtDataUrl,
+          txtFilename,
+          vttBlobUrl,
+          vttDataUrl,
+          vttFilename,
+          srtBlobUrl,
+          srtDataUrl,
+          srtFilename,
+          mdBlobUrl,
+          mdDataUrl,
+          mdFilename,
+          jsonBlobUrl,
+          jsonDataUrl,
+          jsonFilename,
+          attendanceBlobUrl,
+          attendanceDataUrl,
+          attendanceFilename,
+        };
+
+        lastSavePayload = savePayload;
+
+        // Transmit save instructions to background via runtime.sendMessage (reliably wakes suspended MV3 SW),
+        // falling back to port only if sendMessage wasn't acknowledged.
+        for (let attempt = 0; attempt < 4; attempt++) {
+          let acked = false;
+          try {
+            const res = await chrome.runtime.sendMessage(savePayload);
+            if (res?.ok) acked = true;
+          } catch {}
+          if (acked) break;
+          try {
+            getPort().postMessage(savePayload);
+          } catch {}
+          await new Promise((r) => setTimeout(r, 250));
+        }
+
+        log('OFFSCREEN_SAVE dispatched for video, text transcript, subtitles, and attendance sheet');
+      } catch (err: any) {
+        log('Finalization error:', err);
+        emitEvent({
+          type: 'RECORDING_ERROR',
+          code: 'FINALIZATION_FAILED',
+          sessionId: finishedSessionId,
+          error: String(err?.message || err),
+          tabId: activeTabId,
+        });
+      } finally {
+        pendingChunkWrites.clear();
+        pendingAttendance = [];
+        // Completely release all capture tracks so Chrome immediately un-mutes
+        // native tab audio and clears active capture state for subsequent recordings.
+        cleanupStreams();
+        clearCaptionBuffer();
+        if (activeDiskStream) {
+          void abortDiskStream(activeDiskStream);
+          activeDiskStream = null;
+        }
+        capturing = false;
+        isPaused = false;
+        activeSessionId = null;
+        activeTabId = null;
+        activeMeetingId = 'google-meet';
+        sessionStartTime = 0;
+        totalPausedTime = 0;
+        lastPauseTime = 0;
+        pushState(false, { startedAt: 0, realStartTime: 0 });
+        safeResolveSessionDone();
+      }
+    })();
+  };
 
   // Auto-stop if video track ends (tab navigated / closed)
   videoTracks[0]?.addEventListener('ended', () => {
@@ -900,7 +1128,7 @@ async function prepareAndRecord(
     }
   });
 
-  await started;
+  await initPromise;
 }
 
 /**
@@ -999,7 +1227,17 @@ async function flushCaptionBuffer(): Promise<void> {
   if (!pendingCaptionBatch.length) return;
   const batch = pendingCaptionBatch;
   pendingCaptionBatch = [];
-  await recorderDB.writeCaptionsBatch(batch).catch(() => {});
+  try {
+    await recorderDB.writeCaptionsBatch(batch);
+  } catch (err) {
+    log('Caption batch write failed, retrying once:', err);
+    try {
+      await new Promise((r) => setTimeout(r, 250));
+      await recorderDB.writeCaptionsBatch(batch);
+    } catch (err2) {
+      log('Caption batch write retry failed:', err2);
+    }
+  }
 }
 
 function mergeAttendance(existing: AttendeeRecord[], incoming: AttendeeRecord[]): AttendeeRecord[] {
@@ -1093,8 +1331,27 @@ function revokeSessionResources(msg: any): void {
     if (lastSavePayload?.sessionId === msg.sessionId) {
       lastSavePayload = null;
     }
-    log(`Storage cleanup for session ${msg.sessionId}`);
-    recorderDB.deleteSession(msg.sessionId).catch((err) => log('Cleanup error:', err));
+    log(`Revoked in-memory object URLs for session ${msg.sessionId} (preserved in IndexedDB)`);
+  }
+}
+
+async function handleUpdateSessionStatus(msg: any): Promise<{ ok: boolean; error?: string }> {
+  const sessionId = msg?.sessionId;
+  const status = msg?.status;
+  if (typeof sessionId !== 'string' || !sessionId) {
+    return { ok: false, error: 'Missing sessionId' };
+  }
+  if (typeof status !== 'string' || !status) {
+    return { ok: false, error: 'Missing status' };
+  }
+  const endedAt = typeof msg?.endedAt === 'number' ? msg.endedAt : undefined;
+  try {
+    await recorderDB.updateSessionStatus(sessionId, status as any, endedAt);
+    log(`Updated session ${sessionId} status -> ${status}`);
+    return { ok: true };
+  } catch (err: any) {
+    log(`Failed to update session ${sessionId} status -> ${status}:`, err);
+    return { ok: false, error: String(err?.message || err) };
   }
 }
 
@@ -1116,6 +1373,8 @@ function attachRpcListener(port: chrome.runtime.Port): void {
           pendingAttendance = [];
           lastSavePayload = null;
           finalizePromise = null;
+          sessionDonePromise = null;
+          resolveSessionDone = null;
           activeTabId = typeof msg.tabId === 'number' ? msg.tabId : null;
           activeMeetingId = meetingId;
           isMeetMuted = initialMuted;
@@ -1149,9 +1408,16 @@ function attachRpcListener(port: chrome.runtime.Port): void {
 
       if (msg?.type === 'OFFSCREEN_STOP') {
         try {
+          const hadActiveRecorder = !!mediaRecorder;
           stopRecording(msg?.attendance);
           if (finalizePromise) {
             await finalizePromise.catch(() => {});
+          } else if (hadActiveRecorder && sessionDonePromise) {
+            // mediaRecorder.stop() triggers onstop asynchronously; wait for it to finish saving
+            await Promise.race([
+              sessionDonePromise.catch(() => {}),
+              new Promise<void>((resolve) => setTimeout(resolve, 25000)),
+            ]);
           }
           return respond(msg, { ok: true, savePayload: lastSavePayload });
         } catch (e: any) {
@@ -1225,6 +1491,7 @@ function attachRpcListener(port: chrome.runtime.Port): void {
           realStartTime: sessionStartTime,
           chunkCount: recordedChunks,
           totalBytes: recordedBytes,
+          failedChunkCount,
           attendance: pendingAttendance,
         });
       }
@@ -1272,10 +1539,15 @@ function attachRpcListener(port: chrome.runtime.Port): void {
         return;
       }
 
-      // Storage Garbage Collection on confirmed download
+      // In-memory Blob URL revocation (sessions remain recoverable in IndexedDB)
       if (msg?.type === 'REVOKE_BLOB_URL') {
         revokeSessionResources(msg);
         return;
+      }
+
+      if (msg?.type === 'UPDATE_SESSION_STATUS') {
+        const result = await handleUpdateSessionStatus(msg);
+        return respond(msg, result);
       }
 
       if (msg?.type === 'OFFSCREEN_CLEANUP_STREAMS') {
@@ -1294,6 +1566,7 @@ function attachRpcListener(port: chrome.runtime.Port): void {
         totalPausedTime = 0;
         lastPauseTime = 0;
         pushState(false, { startedAt: 0, realStartTime: 0 });
+        safeResolveSessionDone();
         return respond(msg, { ok: true });
       }
 
@@ -1329,6 +1602,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       revokeSessionResources(msg);
       sendResponse({ ok: true });
       return false;
+    }
+    if (msg?.type === 'UPDATE_SESSION_STATUS') {
+      handleUpdateSessionStatus(msg)
+        .then((res) => sendResponse(res))
+        .catch((e) => sendResponse({ ok: false, error: String(e) }));
+      return true;
     }
   } catch (e) {
     sendResponse({ ok: false, error: String(e) });

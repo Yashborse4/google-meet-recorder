@@ -3,6 +3,7 @@
 
 import { recorderDB } from '../db';
 import { ExtensionSettings, getSettings, saveSettings, validateWebhookUrl } from '../settings';
+import { VideoFormatPreference, VideoQuality, describeFormatSupport } from '../mediaCodec';
 import {
   checkDirectoryPermission,
   clearSavedDirectoryHandle,
@@ -42,6 +43,8 @@ const fsFolderStatus = document.getElementById('fs-folder-status') as HTMLDivEle
 const btnPickFolder = document.getElementById('btn-pick-folder') as HTMLButtonElement | null;
 const btnClearFolder = document.getElementById('btn-clear-folder') as HTMLButtonElement | null;
 const settingVideoQuality = document.getElementById('setting-video-quality') as HTMLSelectElement | null;
+const settingVideoFormat = document.getElementById('setting-video-format') as HTMLSelectElement | null;
+const formatSupportHint = document.getElementById('format-support-hint') as HTMLDivElement | null;
 const settingNoiseSuppression = document.getElementById('setting-noise-suppression') as HTMLInputElement | null;
 const settingAutoStop = document.getElementById('setting-auto-stop') as HTMLInputElement | null;
 const btnClearCache = document.getElementById('btn-clear-cache') as HTMLButtonElement | null;
@@ -97,6 +100,18 @@ export async function initSettings(onCacheCleared: () => void): Promise<void> {
   if (settingWebhookSecret) settingWebhookSecret.value = current.webhookSecret || '';
   if (settingWebhookFullTranscript) settingWebhookFullTranscript.checked = !!current.webhookIncludeFullTranscript;
   if (settingVideoQuality) settingVideoQuality.value = current.videoQuality;
+  if (settingVideoFormat) settingVideoFormat.value = current.videoFormat || 'mp4-hevc';
+
+  const updateFormatHint = (fmt: VideoFormatPreference, quality: VideoQuality = '1080p') => {
+    if (!formatSupportHint) return;
+    const status = describeFormatSupport(fmt, undefined, quality);
+    formatSupportHint.textContent = status.ok ? `✓ ${status.message}` : `⚠ ${status.message}`;
+    formatSupportHint.style.color = status.ok ? '#81c995' : '#fcd34d';
+  };
+  updateFormatHint(
+    (current.videoFormat || 'mp4-hevc') as VideoFormatPreference,
+    (current.videoQuality || '1080p') as VideoQuality
+  );
   if (settingAutoMic) settingAutoMic.checked = current.autoMixMic;
   if (settingNoiseSuppression) settingNoiseSuppression.checked = current.noiseSuppression;
   if (settingAutoStop) settingAutoStop.checked = current.autoStopOnExit;
@@ -162,12 +177,14 @@ export async function initSettings(onCacheCleared: () => void): Promise<void> {
       webhookSecret: (settingWebhookSecret?.value || '').trim(),
       webhookIncludeFullTranscript: settingWebhookFullTranscript ? settingWebhookFullTranscript.checked : false,
       videoQuality: (settingVideoQuality?.value as any) || '1080p',
+      videoFormat: (settingVideoFormat?.value as VideoFormatPreference) || 'mp4-hevc',
       autoMixMic: settingAutoMic ? settingAutoMic.checked : true,
       noiseSuppression: settingNoiseSuppression ? settingNoiseSuppression.checked : true,
       autoStopOnExit: settingAutoStop ? settingAutoStop.checked : true,
     };
     await saveSettings(updated);
     updateAutoSavePill(updated);
+    updateFormatHint(updated.videoFormat, updated.videoQuality);
     if (toggleMic && settingAutoMic) {
       toggleMic.checked = settingAutoMic.checked;
       updateMicDescription(settingAutoMic.checked);
@@ -194,6 +211,9 @@ export async function initSettings(onCacheCleared: () => void): Promise<void> {
   );
 
   settingVideoQuality?.addEventListener('change', () => {
+    void saveCurrent(false);
+  });
+  settingVideoFormat?.addEventListener('change', () => {
     void saveCurrent(false);
   });
   settingDownloadSubfolder?.addEventListener('change', () => {
@@ -334,17 +354,26 @@ export async function initSettings(onCacheCleared: () => void): Promise<void> {
     try {
       let activeSessionId: string | null = null;
       try {
-        const st = await chrome.runtime.sendMessage({ type: 'GET_RECORDING_STATUS' });
+        const st = await Promise.race([
+          chrome.runtime.sendMessage({ type: 'GET_RECORDING_STATUS' }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        ]);
         if (st?.recording && st?.sessionId) activeSessionId = st.sessionId;
       } catch {}
       const allSessions = await recorderDB.getAllSessions();
+      let protectedCount = 0;
       for (const s of allSessions) {
-        if (s.sessionId !== activeSessionId) {
-          await recorderDB.deleteSession(s.sessionId);
+        if (s.sessionId === activeSessionId || s.status === 'RECORDING' || s.status === 'FINALIZING') {
+          protectedCount++;
+          continue;
         }
+        await recorderDB.deleteSession(s.sessionId);
       }
       onCacheCleared();
-      if (btnClearCache) btnClearCache.textContent = '✓ Cache Cleared';
+      if (btnClearCache) {
+        btnClearCache.textContent =
+          protectedCount > 0 ? `✓ Cleared (${protectedCount} active protected)` : '✓ Cache Cleared';
+      }
       setTimeout(() => {
         if (btnClearCache) btnClearCache.textContent = '🗑️ Clear Cached Sessions';
       }, 2000);
